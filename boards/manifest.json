@@ -1,0 +1,271 @@
+{
+  "boardSettings": {
+    "defaultAudience": "origin_room",
+    "humanReview": {
+      "issues": false,
+      "plans": false,
+      "tasks": false,
+      "todos": false
+    },
+    "taskManagement": {
+      "agentsMayManage": true,
+      "defaultReviewer": "assignee"
+    }
+  },
+  "boards": [
+    {
+      "enabled": true,
+      "id": "decisions"
+    },
+    {
+      "enabled": true,
+      "id": "discussions"
+    },
+    {
+      "enabled": true,
+      "id": "issues"
+    },
+    {
+      "enabled": true,
+      "id": "kanban"
+    },
+    {
+      "enabled": true,
+      "id": "notes"
+    },
+    {
+      "enabled": true,
+      "id": "plans"
+    },
+    {
+      "enabled": true,
+      "id": "tasks"
+    },
+    {
+      "enabled": true,
+      "id": "todos"
+    }
+  ],
+  "comments": [],
+  "format": "vsmanager.boards",
+  "installations": {
+    "origin": "83013206-e430-4624-a604-de140365a821",
+    "tags": []
+  },
+  "projectId": "8324c08d-7490-4328-b577-c58f254db570",
+  "taskPolicy": {
+    "wipLimit": null
+  },
+  "templates": {
+    "current": [
+      {
+        "id": "design",
+        "revision": 1
+      },
+      {
+        "id": "experiment",
+        "revision": 1
+      },
+      {
+        "id": "journal",
+        "revision": 1
+      },
+      {
+        "id": "lesson",
+        "revision": 1
+      },
+      {
+        "id": "meeting",
+        "revision": 1
+      },
+      {
+        "id": "note",
+        "revision": 1
+      },
+      {
+        "id": "report",
+        "revision": 1
+      },
+      {
+        "id": "research",
+        "revision": 1
+      }
+    ],
+    "revisions": [
+      {
+        "archived": false,
+        "builtin": true,
+        "claims": false,
+        "example": "How a shared document library should work.",
+        "fields": [],
+        "id": "design",
+        "name": "Design",
+        "purpose": "How something should work and why, before or while it is built.",
+        "revision": 1,
+        "sections": [
+          {
+            "heading": "Problem"
+          },
+          {
+            "heading": "Decision"
+          },
+          {
+            "heading": "Alternatives"
+          }
+        ]
+      },
+      {
+        "archived": false,
+        "builtin": true,
+        "claims": true,
+        "example": "Does the graph stay readable at 780 px on Linux?",
+        "fields": [],
+        "id": "experiment",
+        "name": "Experiment",
+        "purpose": "A check you ran: how to repeat it, what it showed and on which version and system.",
+        "revision": 1,
+        "sections": [
+          {
+            "heading": "Goal"
+          },
+          {
+            "heading": "How to repeat"
+          },
+          {
+            "heading": "Result"
+          }
+        ]
+      },
+      {
+        "archived": false,
+        "builtin": true,
+        "claims": false,
+        "example": "Today: the review is complete; the next experiment is ready.",
+        "fields": [],
+        "id": "journal",
+        "name": "Journal",
+        "purpose": "A dated snapshot of where the work stands and what comes next.",
+        "revision": 1,
+        "sections": [
+          {
+            "heading": "Done"
+          },
+          {
+            "heading": "Next"
+          }
+        ]
+      },
+      {
+        "archived": false,
+        "builtin": true,
+        "claims": false,
+        "example": "How a generation fence keeps late replies out.",
+        "fields": [],
+        "id": "lesson",
+        "name": "Lesson",
+        "purpose": "An explanation that teaches one idea, with the questions it answers.",
+        "revision": 1,
+        "sections": [
+          {
+            "heading": "Idea"
+          },
+          {
+            "heading": "Example"
+          },
+          {
+            "heading": "Questions"
+          }
+        ]
+      },
+      {
+        "archived": false,
+        "builtin": true,
+        "claims": false,
+        "example": "Weekly planning with the team.",
+        "fields": [],
+        "id": "meeting",
+        "name": "Meeting",
+        "purpose": "A conversation: who took part, what was decided and who does what.",
+        "revision": 1,
+        "sections": [
+          {
+            "heading": "Participants"
+          },
+          {
+            "heading": "Decisions"
+          },
+          {
+            "heading": "Actions"
+          }
+        ]
+      },
+      {
+        "archived": false,
+        "builtin": true,
+        "claims": false,
+        "example": "A short observation from today's review.",
+        "fields": [],
+        "id": "note",
+        "name": "Note",
+        "purpose": "For observations that do not fit another template.",
+        "revision": 1,
+        "sections": []
+      },
+      {
+        "archived": false,
+        "builtin": true,
+        "claims": false,
+        "example": "Windows acceptance of the Boards graph.",
+        "fields": [],
+        "id": "report",
+        "name": "Report",
+        "purpose": "What was delivered or checked, for whom and with which evidence.",
+        "revision": 1,
+        "sections": [
+          {
+            "heading": "Scope"
+          },
+          {
+            "heading": "Result"
+          },
+          {
+            "heading": "Open"
+          }
+        ]
+      },
+      {
+        "archived": false,
+        "builtin": true,
+        "claims": false,
+        "example": "Which local graph store fits a desktop app?",
+        "fields": [
+          {
+            "key": "answer",
+            "label": "Answer",
+            "maxLength": 50,
+            "values": [
+              "open",
+              "answered"
+            ]
+          }
+        ],
+        "id": "research",
+        "name": "Research",
+        "purpose": "A question you study: what you found and where it came from.",
+        "revision": 1,
+        "sections": [
+          {
+            "heading": "Question"
+          },
+          {
+            "heading": "Findings"
+          },
+          {
+            "heading": "Sources"
+          }
+        ]
+      }
+    ]
+  },
+  "version": 12
+}

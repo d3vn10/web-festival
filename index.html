@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0E1418">
+  <title>WEBFEST</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'acid-lime': '#B8F146',
+        'ember-coral': '#E86442',
+        'electric-cyan': '#56D6E8',
+        'border-subtle': '#2B353B',
+        'lane-1': '#F26444',
+        'lane-2': '#E8D24A',
+        'lane-3': '#B8F146',
+        'lane-4': '#56D6E8',
+        'lane-5': '#9B82F3',
+        'dark-primary': '#F7FFE0',
+        'dark-on-primary': '#243600',
+        'dark-primary-container': '#B8F146',
+        'dark-on-primary-container': '#4C6C00',
+        'dark-secondary': '#FFB4A2',
+        'dark-on-secondary': '#611200',
+        'dark-secondary-container': '#881F02',
+        'dark-on-secondary-container': '#FF9B81',
+        'dark-tertiary': '#F5FDFF',
+        'dark-on-tertiary': '#00363D',
+        'dark-tertiary-container': '#86EFFF',
+        'dark-on-tertiary-container': '#006D78',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#0E1418',
+        'dark-on-background': '#DDE3E9',
+        'dark-surface': '#0E1418',
+        'dark-surface-dim': '#0E1418',
+        'dark-surface-bright': '#343A3E',
+        'dark-surface-container-lowest': '#090F13',
+        'dark-surface-container-low': '#161C20',
+        'dark-surface-container': '#1A2024',
+        'dark-surface-container-high': '#252B2F',
+        'dark-surface-container-highest': '#2F363A',
+        'dark-on-surface': '#DDE3E9',
+        'dark-surface-variant': '#434936',
+        'dark-on-surface-variant': '#C3C9B0',
+        'dark-outline': '#8D937C',
+        'dark-outline-variant': '#434936',
+        'dark-inverse-surface': '#DDE3E9',
+        'dark-inverse-on-surface': '#2B3135',
+        'dark-inverse-primary': '#496800',
+        'dark-shadow': '#000000',
+        'dark-scrim': '#000000',
+      },
+      borderRadius: {
+        'xs': '2px',
+        'sm': '4px',
+        'DEFAULT': '6px',
+        'md': '8px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '16px',
+        'gutter-xl': '24px',
+        'section': '32px',
+        'page-margin': '32px',
+      },
+      fontFamily: {
+        'display': ['"Wix Madefor Display"', 'sans-serif'],
+        'headline': ['"Wix Madefor Display"', 'sans-serif'],
+        'title': ['"Ubuntu"', 'sans-serif'],
+        'body': ['"Ubuntu"', 'sans-serif'],
+        'label': ['"Ubuntu"', 'sans-serif'],
+        'mono': ['"Red Hat Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['56px', { lineHeight: '60px', letterSpacing: '-1.5px', fontWeight: '800' }],
+        'display-lg-mobile': ['32px', { lineHeight: '36px', letterSpacing: '-0.75px', fontWeight: '800' }],
+        'display-md': ['44px', { lineHeight: '48px', letterSpacing: '-1px', fontWeight: '800' }],
+        'display-md-mobile': ['28px', { lineHeight: '32px', letterSpacing: '-0.5px', fontWeight: '800' }],
+        'headline-lg': ['32px', { lineHeight: '36px', letterSpacing: '-0.5px', fontWeight: '800' }],
+        'headline-md': ['24px', { lineHeight: '28px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'title-lg': ['18px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '700' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '700' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '700' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'label-sm': ['12px', { lineHeight: '14px', letterSpacing: '0.8px', fontWeight: '700' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '90ms',
+        'surface-enter': '180ms',
+        'surface-exit': '120ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Wix+Madefor+Display:wght@700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Ubuntu:wght@400;500;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Red+Hat+Mono:wght@500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=block" rel="stylesheet">
+  <link rel="stylesheet" href="./src/game.css">
+</head>
+<body class="min-h-screen flex flex-col bg-dark-background text-dark-on-surface font-body antialiased selection:bg-acid-lime selection:text-dark-background">
+  <header id="wf-header" class="w-full border-b border-electric-cyan/40 bg-dark-surface-container-lowest cyber-header shrink-0">
+    <div class="max-w-7xl mx-auto px-page-margin h-16 flex items-center justify-between gap-gutter-md">
+      <button type="button" id="wf-brand-btn" class="brand inline-flex items-center gap-gutter-md bg-transparent border-0 p-0 cursor-pointer rounded-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-acid-lime">
+        <svg width="28" height="20" viewBox="0 0 24 18" fill="none" aria-hidden="true">
+          <path d="M2 16L6 2H9L5 16H2Z" fill="#B8F146"></path>
+          <path d="M8 16L12 2H15L11 16H8Z" fill="#B8F146"></path>
+          <path d="M14 16L18 2H21L17 16H14Z" fill="#B8F146"></path>
+        </svg>
+        <span class="font-display text-title-lg tracking-widest uppercase text-dark-on-surface cyber-text-glow">WEBFEST</span>
+      </button>
+
+      <div class="hidden md:flex items-center gap-gutter-lg" aria-hidden="true">
+        <span class="inline-flex items-center gap-gutter-xs text-body-md text-dark-on-surface-variant">
+          <span class="px-gutter-sm py-gutter-xs bg-dark-surface-container border border-border-subtle rounded-xs font-mono text-mono-md text-dark-on-surface">↑ ↓ ← →</span>
+          <span>Navigate</span>
+        </span>
+        <span class="inline-flex items-center gap-gutter-xs text-body-md text-dark-on-surface-variant">
+          <span class="px-gutter-sm py-gutter-xs bg-dark-surface-container border border-border-subtle border-b-2 border-b-lane-3 rounded-xs font-mono text-mono-md text-dark-on-surface">Enter</span>
+          <span>Select</span>
+        </span>
+        <span class="inline-flex items-center gap-gutter-xs text-body-md text-dark-on-surface-variant">
+          <span class="px-gutter-sm py-gutter-xs bg-dark-surface-container border border-border-subtle border-b-2 border-b-lane-1 rounded-xs font-mono text-mono-md text-dark-on-surface">Esc / ⌫</span>
+          <span>Back</span>
+        </span>
+      </div>
+
+      <div class="flex items-center gap-gutter-sm">
+        <div id="wf-header-volume"></div>
+        <div id="wf-multiplayer-wrap" hidden>
+          <div id="online-root" hidden></div>
+          <button type="button" id="wf-multiplayer-btn" hidden class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm bg-dark-surface-container-low border border-electric-cyan/30 rounded-sm cyber-panel font-label text-label-lg text-dark-on-surface hover:border-acid-lime transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-title-lg text-acid-lime" aria-hidden="true">public</span>
+            <span>Multiplayer</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="game-root" class="flex-1 w-full"></main>
+
+  <script type="importmap">
+    { "imports": {
+      "three": "./vendor/build/three.module.min.js",
+      "three/addons/": "./vendor/examples/jsm/"
+    } }
+  </script>
+  <script type="module" src="./src/game.js"></script>
+  <script type="module" src="./online.mjs"></script>
+</body>
+</html>

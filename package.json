@@ -1,0 +1,18 @@
+{
+  "name": "webfest",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "server": "node dev-server.mjs",
+    "online": "node online-server.mjs",
+    "catalog": "node scripts/build-music-catalog.mjs",
+    "prebuild": "npm run catalog",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "vite": "^6.4.6"
+  }
+}

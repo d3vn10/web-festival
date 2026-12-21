@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "projectId": "8324c08d-7490-4328-b577-c58f254db570",
+  "settings": {
+    "name": "WebFest",
+    "description": "Build a web based rhythm game that mimicks Fortnite's Festival mode.",
+    "icon": "pic:music",
+    "rules": "",
+    "additionalRules": [],
+    "roomMessages": false,
+    "toolDetailsKeepReplies": null
+  },
+  "connections": []
+}

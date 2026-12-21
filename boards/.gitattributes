@@ -1,0 +1,6 @@
+
+# VS Manager managed data
+files/** -text -filter -ident -working-tree-encoding
+records/*.md text eol=lf -filter -ident -working-tree-encoding
+progress/*.md text eol=lf -filter -ident -working-tree-encoding
+manifest.json text eol=lf -filter -ident -working-tree-encoding

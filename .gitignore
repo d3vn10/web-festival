@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+.env.local
+.env.*.local
+*.tmp.*
+shared-music/
+public/shared-music/*.con
+public/shared-music/**/*.con
+!public/shared-music/catalog.json

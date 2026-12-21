@@ -1,0 +1,318 @@
+{
+  "version": 1,
+  "project": "8324c08d-7490-4328-b577-c58f254db570",
+  "source": "83013206-e430-4624-a604-de140365a821",
+  "rooms": [
+    {
+      "uuid": "5aa46656-7970-4003-b305-a8d9815d7dc1",
+      "name": "VS Manager guide",
+      "agents": [
+        {
+          "identity": "agent:[\"5aa46656-7970-4003-b305-a8d9815d7dc1\",\"vm-guide\"]",
+          "name": "Guide"
+        }
+      ]
+    },
+    {
+      "uuid": "5ddbef0e-5350-45f5-92ae-7789d4985834",
+      "name": "Maken & Elaine",
+      "agents": [
+        {
+          "identity": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"codex-desktop-airhead\"]",
+          "name": "airhead"
+        },
+        {
+          "identity": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"grok-dawna\"]",
+          "name": "dawna"
+        },
+        {
+          "identity": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-elaine\"]",
+          "name": "Elaine"
+        },
+        {
+          "identity": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+          "name": "Maken"
+        }
+      ]
+    }
+  ],
+  "spans": [
+    {
+      "task": "bc9bf275-141a-4c3d-92e4-16588d0e345b",
+      "interval": {
+        "id": "6824088d-547e-4ece-8773-26074298b870",
+        "report": "b48f9ce1-af76-4a7a-9306-a1c2ce9830dd",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797616847130,
+        "end": 1797617207104,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "0ebc6154-f7ab-45ad-bdab-795aad94f626",
+      "interval": {
+        "id": "8edc3e60-aa10-4959-b915-80c8733320c2",
+        "report": "28a35716-7ece-40fa-afc6-cdc2bea5f9e2",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-elaine\"]",
+        "start": 1797616856575,
+        "end": 1797617344902,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "c462e708-34dd-4799-98f5-15b3e225b0c7",
+      "interval": {
+        "id": "e0266430-b278-47e6-a34d-740de1e3408f",
+        "report": "f513f7e1-d983-46c9-906b-a2363bcc11cf",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797618137466,
+        "end": 1797618525317,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "b6165b02-4b1e-4023-aaea-8f0367c07b44",
+      "interval": {
+        "id": "3974d092-ae04-4cb6-a2a2-5d91f7ea7e0e",
+        "report": "134e15ae-825a-4aa4-9c81-d4492a96b741",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-elaine\"]",
+        "start": 1797618214035,
+        "end": 1797618510672,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": {
+        "interval": "fb2ad59c-e7ae-450f-aae0-ab4f01a2cff6",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-elaine\"]",
+        "start": 1797618593728,
+        "end": 1797618695585
+      },
+      "interrupted": true,
+      "outcome": null
+    },
+    {
+      "task": "03709a34-b364-4865-9047-d3381b33af3f",
+      "interval": {
+        "id": "80ccb06c-dea0-4622-9b2a-4a66195af7b5",
+        "report": "69b82561-9d8d-4aaf-88c4-f4d073c30303",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797618546514,
+        "end": 1797618585121,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "b6165b02-4b1e-4023-aaea-8f0367c07b44",
+      "interval": {
+        "id": "fb2ad59c-e7ae-450f-aae0-ab4f01a2cff6",
+        "report": "134e15ae-825a-4aa4-9c81-d4492a96b741",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-elaine\"]",
+        "start": 1797618593728,
+        "end": 1797618695585,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": {
+        "interval": "3974d092-ae04-4cb6-a2a2-5d91f7ea7e0e",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-elaine\"]",
+        "start": 1797618214035,
+        "end": 1797618510672
+      },
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "a271dbff-3589-4d1a-9a85-027e2840fd3c",
+      "interval": {
+        "id": "2df7d76f-2593-4ad1-af03-5dba6b125f3e",
+        "report": "15ed57fe-a7ed-41b7-bbdc-29adb2e5fb71",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"codex-desktop-airhead\"]",
+        "start": 1797642062752,
+        "end": 1797642225832,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": "cancelled"
+    },
+    {
+      "task": "a271dbff-3589-4d1a-9a85-027e2840fd3c",
+      "interval": {
+        "id": "77cc3f27-7056-4fe0-8868-322aeb7a24a2",
+        "report": "66a13ec6-0e7a-4f89-b203-a6441513e0c0",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"codex-desktop-airhead\"]",
+        "start": 1797642311027,
+        "end": 1797642718429,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "2446ebf6-7982-466e-823f-6140ca61a8ef",
+      "interval": {
+        "id": "f7eda73b-a4ad-4dfe-b8ce-e35d33671207",
+        "report": "b7e1bd77-d75d-468c-8d1f-9bc46591459b",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797645167255,
+        "end": 1797645599079,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": true,
+      "outcome": null
+    },
+    {
+      "task": "e2ecb892-1298-455d-b057-3480b5fe845d",
+      "interval": {
+        "id": "fd7cb33e-12a3-48f2-aa71-df1b32b7db00",
+        "report": "dc952a97-e3b9-4131-aa9b-065a5cf2eb60",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797657715860,
+        "end": 1797658141852,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "aff1b531-f986-49e5-8cf3-231e64ccaae9",
+      "interval": {
+        "id": "fc75d744-7b2f-4330-aefb-338089c13208",
+        "report": "45bb6e8b-0db6-42cc-804e-5cafa1646b50",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797665589562,
+        "end": 1797665826906,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "ee31fc23-9fcd-41e1-ae30-c7726827d093",
+      "interval": {
+        "id": "9d6f96e2-c430-46ba-85f3-cb956bd2a853",
+        "report": "443dc498-5cc1-4a23-86d8-fee54c414996",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797667185569,
+        "end": 1797692021509,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": {
+        "interval": "3114906d-6370-42a3-88d5-3488d7b0a361",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797692782712,
+        "end": 1797692813315
+      },
+      "interrupted": true,
+      "outcome": null
+    },
+    {
+      "task": "ee31fc23-9fcd-41e1-ae30-c7726827d093",
+      "interval": {
+        "id": "3114906d-6370-42a3-88d5-3488d7b0a361",
+        "report": "443dc498-5cc1-4a23-86d8-fee54c414996",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797692782712,
+        "end": 1797692813315,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": {
+        "interval": "9d6f96e2-c430-46ba-85f3-cb956bd2a853",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797667185569,
+        "end": 1797692021509
+      },
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "f497e04c-1b55-4949-9545-308220f49667",
+      "interval": {
+        "id": "bd6d39e9-37e9-48c6-adc0-fe06b6fd8166",
+        "report": "6ea260a4-1847-477e-b779-8ea8a69f7d41",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797692971735,
+        "end": 1797693090904,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": "done"
+    },
+    {
+      "task": "b4b08acb-1bd5-4164-9c8c-aa85f67165d3",
+      "interval": {
+        "id": "c06911bc-8cfc-46b8-82cf-336238827be4",
+        "report": "86818bd3-df92-42ed-8996-41a8a4f8b4a5",
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "start": 1797693294562,
+        "end": 1797696426579,
+        "ending": "declared",
+        "clockAnomaly": false
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": true,
+      "outcome": null
+    },
+    {
+      "task": "f497e04c-1b55-4949-9545-308220f49667",
+      "interval": {
+        "id": "ce128ab5-2490-4a5e-a0a3-b250c5a99eaf",
+        "start": 1797696448248,
+        "owner": "agent:[\"5ddbef0e-5350-45f5-92ae-7789d4985834\",\"vm-maken\"]",
+        "report": "11911b66-60fd-4bc8-a6ac-48319f675c7d",
+        "end": null,
+        "clockAnomaly": false,
+        "ending": "unknown"
+      },
+      "earlier": null,
+      "later": null,
+      "interrupted": false,
+      "outcome": null,
+      "sourceOpen": true
+    }
+  ]
+}
