@@ -8,8 +8,11 @@ if (root) mountOnline(root);
 function mountOnline(root) {
   const style = document.createElement('style');
   style.textContent = `
-    .wf-online { color:inherit; background:#151a1c; border:1px solid var(--line,#344043); border-radius:4px; padding:.65rem .9rem; max-width:22rem; font: .9rem system-ui; }
-    .wf-online summary { cursor:pointer; font-weight:700; }
+    .wf-online { position:relative; color:inherit; font:.9rem system-ui; }
+    .wf-online summary { cursor:pointer; font-weight:700; list-style:none; background:#161C20; border:1px solid rgba(86,214,232,.35); border-radius:4px; padding:.45rem .8rem; white-space:nowrap; }
+    .wf-online summary::-webkit-details-marker { display:none; }
+    .wf-online summary:hover { border-color:#B8F146; }
+    .wf-online-panel { position:absolute; top:calc(100% + 8px); right:0; z-index:100; width:min(22rem, calc(100vw - 2rem)); max-height:calc(100vh - 5rem); overflow-y:auto; color:inherit; background:#151a1c; border:1px solid rgba(86,214,232,.45); border-radius:6px; padding:.85rem 1rem; box-shadow:0 12px 32px rgba(0,0,0,.55); }
     .wf-online form, .wf-online .wf-actions { display:flex; flex-wrap:wrap; gap:.45rem; margin:.6rem 0; align-items:center; }
     .wf-online input, .wf-online select, .wf-online button { color:inherit; background:#171d20; border:1px solid var(--line,#344043); border-radius:4px; padding:.35rem .55rem; font:inherit; max-width:100%; }
     .wf-online button { cursor:pointer; }
@@ -32,6 +35,7 @@ function mountOnline(root) {
   panel.className = 'wf-online';
   panel.innerHTML = `
     <summary>Multiplayer &amp; scores</summary>
+    <div class="wf-online-panel">
     <form data-lobby>
       <input name="name" aria-label="Player name" maxlength="24" placeholder="Player name">
       <button type="button" data-create>Create lobby</button>
@@ -56,6 +60,7 @@ function mountOnline(root) {
     </div>
     <p data-status role="status"></p>
     <div data-account></div>
+    </div>
   `;
   root.append(panel);
   const highways = createTeammateHighways();

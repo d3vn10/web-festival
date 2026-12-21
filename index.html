@@ -122,7 +122,7 @@ globalThis.tailwind.config = {
   <link rel="stylesheet" href="./src/game.css">
 </head>
 <body class="min-h-screen flex flex-col bg-dark-background text-dark-on-surface font-body antialiased selection:bg-acid-lime selection:text-dark-background">
-  <header id="wf-header" class="w-full border-b border-electric-cyan/40 bg-dark-surface-container-lowest cyber-header shrink-0">
+  <header id="wf-header" class="relative z-50 w-full border-b border-electric-cyan/40 bg-dark-surface-container-lowest cyber-header shrink-0">
     <div class="max-w-7xl mx-auto px-page-margin h-16 flex items-center justify-between gap-gutter-md">
       <button type="button" id="wf-brand-btn" class="brand inline-flex items-center gap-gutter-md bg-transparent border-0 p-0 cursor-pointer rounded-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-acid-lime">
         <svg width="28" height="20" viewBox="0 0 24 18" fill="none" aria-hidden="true">
@@ -150,7 +150,7 @@ globalThis.tailwind.config = {
 
       <div class="flex items-center gap-gutter-sm">
         <div id="wf-header-volume"></div>
-        <div id="wf-multiplayer-wrap" hidden>
+        <div id="wf-multiplayer-wrap" class="relative" hidden>
           <div id="online-root" hidden></div>
           <button type="button" id="wf-multiplayer-btn" hidden class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm bg-dark-surface-container-low border border-electric-cyan/30 rounded-sm cyber-panel font-label text-label-lg text-dark-on-surface hover:border-acid-lime transition-colors duration-state-change ease-state-change">
             <span class="material-symbols-outlined text-title-lg text-acid-lime" aria-hidden="true">public</span>

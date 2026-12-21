@@ -31,14 +31,46 @@ const id = () => randomBytes(24).toString('hex');
 const timestamp = () => Date.now();
 const ttl = 2 * 60 * 60 * 1000;
 
-const CORS_HEADERS = {
-  'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization, x-webfest-library',
-};
+const configuredOrigins = [
+  origin,
+  ...(process.env.ALLOWED_ORIGINS || '').split(','),
+  ...(process.env.GAME_URL || '').split(','),
+].map(value => value.trim().replace(/\/+$/, '')).filter(Boolean);
+const hasExplicitAllowedOrigins = Boolean((process.env.ALLOWED_ORIGINS || '').trim());
 
-function send(res, status, payload) {
-  res.writeHead(status, { ...CORS_HEADERS, 'content-type': 'application/json', 'cache-control': 'no-store' });
+function isAllowedOrigin(reqOrigin) {
+  if (!reqOrigin) return true;
+  const normalized = reqOrigin.trim().replace(/\/+$/, '');
+  if (configuredOrigins.includes(normalized)) return true;
+  try {
+    const { hostname } = new URL(normalized);
+    if (
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname.endsWith('.workers.dev') ||
+      hostname.endsWith('.pages.dev')
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return !hasExplicitAllowedOrigins;
+}
+
+function corsHeaders(req) {
+  const reqOrigin = req?.headers?.origin;
+  const allowOrigin = reqOrigin && isAllowedOrigin(reqOrigin) ? reqOrigin : '*';
+  return {
+    'access-control-allow-origin': allowOrigin,
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': 'content-type, authorization, x-webfest-library',
+    ...(allowOrigin !== '*' ? { vary: 'Origin' } : {}),
+  };
+}
+
+function send(res, status, payload, req) {
+  res.writeHead(status, { ...corsHeaders(req), 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(payload));
 }
 
@@ -151,18 +183,20 @@ async function api(req, res, url) {
   const account = session?.expires > timestamp() ? session : null;
   if (req.method === 'GET' && pathname === '/api/online/ping') {
     res.writeHead(200, {
+      ...corsHeaders(req),
       'content-type': 'application/json',
       'cache-control': 'no-store',
-      'access-control-allow-origin': '*',
     });
     res.end(JSON.stringify({ ok: true, port }));
     return;
   }
   if (req.method === 'GET' && pathname === '/api/online/account') {
     const scores = account ? db.prepare('SELECT played, result FROM scores WHERE subject = ? ORDER BY played DESC LIMIT 20').all(account.sub) : [];
-    return send(res, 200, { googleEnabled, name: account?.name, scores: scores.map(row => ({ played: row.played, ...JSON.parse(row.result) })) });
+    return send(res, 200, { googleEnabled, name: account?.name, scores: scores.map(row => ({ played: row.played, ...JSON.parse(row.result) })) }, req);
   }
-  if (req.method === 'POST' && req.headers.origin !== origin) return send(res, 403, { error: 'Origin does not match the configured game URL.' });
+  if (req.method === 'POST' && req.headers.origin && !isAllowedOrigin(req.headers.origin)) {
+    return send(res, 403, { error: 'Origin does not match the configured game URL.' }, req);
+  }
   if (req.method === 'POST' && pathname === '/api/online/logout') {
     sessions.delete(sessionKey);
     setCookie(res, 'webfest_session', '', 0);
@@ -285,7 +319,7 @@ createServer(async (req, res) => {
   try {
     const url = new URL(req.url, origin);
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, CORS_HEADERS);
+      res.writeHead(204, corsHeaders(req));
       return res.end();
     }
     if (url.pathname.startsWith('/api/library/')) return await musicLibrary(req, res, url);
