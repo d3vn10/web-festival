@@ -63,9 +63,15 @@ async function main() {
   await mkdir(publicMusicDir, { recursive: true });
   const files = await collectPackages(sourceDir);
   if (!files.length) {
-    await writeFile(catalogPath, "[]\n", "utf8");
-    console.log("catalog: no .con files found in shared-music/; wrote empty catalog.json");
-    return;
+    try {
+      await stat(catalogPath);
+      console.log("catalog: no .con files found in shared-music/; keeping existing public/shared-music/catalog.json");
+      return;
+    } catch {
+      await writeFile(catalogPath, "[]\n", "utf8");
+      console.log("catalog: no .con files found in shared-music/; wrote empty catalog.json");
+      return;
+    }
   }
 
   // First pass: determine collision-free URL-safe slug names.
