@@ -8,7 +8,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { instruments, difficulties } from './src/music.js';
 
-const port = Number(process.env.WEBFEST_PORT || 4174);
+const port = Number(process.env.PORT || process.env.WEBFEST_PORT) || 4174;
+const host = process.env.HOST || process.env.WEBFEST_BIND || '0.0.0.0';
 const origin = new URL(process.env.WEBFEST_ORIGIN || `http://localhost:${port}`).origin;
 const clientId = process.env.GOOGLE_CLIENT_ID;
 const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
@@ -30,8 +31,14 @@ const id = () => randomBytes(24).toString('hex');
 const timestamp = () => Date.now();
 const ttl = 2 * 60 * 60 * 1000;
 
+const CORS_HEADERS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
+  'access-control-allow-headers': 'content-type, authorization, x-webfest-library',
+};
+
 function send(res, status, payload) {
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.writeHead(status, { ...CORS_HEADERS, 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(payload));
 }
 
@@ -277,6 +284,10 @@ const musicLibrary = createMusicLibrary();
 createServer(async (req, res) => {
   try {
     const url = new URL(req.url, origin);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, CORS_HEADERS);
+      return res.end();
+    }
     if (url.pathname.startsWith('/api/library/')) return await musicLibrary(req, res, url);
     if (url.pathname.startsWith('/api/online/')) return await api(req, res, url);
     if (req.method === 'GET' && ['/auth/google', '/auth/google/callback'].includes(url.pathname)) return await auth(req, res, url);
@@ -293,5 +304,5 @@ createServer(async (req, res) => {
     if (res.headersSent) return res.destroy();
     send(res, 400, { error: error instanceof SyntaxError ? 'Invalid JSON.' : 'The online request could not be completed.' });
   }
-}).listen(port, process.env.WEBFEST_BIND || '127.0.0.1', () => console.log(`WebFest online: ${origin}`));
+}).listen(port, host, () => console.log(`WebFest online listening on http://${host}:${port} (${origin})`));
 
