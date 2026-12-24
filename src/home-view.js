@@ -10,6 +10,9 @@ import { auth, signInWithGoogle, logOut } from "./firebase.js";
 import {
   listCatalogSongs, checkIsAdmin, importSongsManifest, upsertCatalogSong, deleteCatalogSong,
 } from "./song-catalog.js";
+import {
+  fetchLeaderboard, getAccountState, renderAvatarHtml, subscribeAccount,
+} from "./account-service.js";
 
 const PLAYLIST_STORAGE_KEY = "webfest.playlists";
 const AUTOSTART_KEY = "webfest.autoStartQueue";
@@ -134,15 +137,64 @@ export function mountHomeView(root, {
   let playlists = loadPlaylists();
   if (!homeState.activePlaylistId && playlists.length) homeState.activePlaylistId = playlists[0].id;
 
-  // Hover audio preview controller
+  // Hover audio preview controller (with debounce + loading/playing visual state)
   let previewToken = 0;
   let previewSource = null;
   let previewGain = null;
   let previewTrackId = null;
+  let previewState = "idle"; // "idle" | "loading" | "playing"
   let previewFadeTimer = null;
+  let previewStopTimer = null;
+  let previewHoverTimer = null;
+
+  function updatePreviewVisuals() {
+    const icon = root.querySelector("#inspector-preview-icon");
+    const btn = root.querySelector("#inspector-preview-btn");
+    if (btn) {
+      const isSelected = Boolean(previewTrackId && previewTrackId === homeState.selectedId);
+      const isLoading = isSelected && previewState === "loading";
+      const isPlaying = isSelected && previewState === "playing";
+      if (icon) {
+        if (isLoading) {
+          icon.className = "wf-spinner";
+          icon.textContent = "";
+        } else {
+          icon.className = "material-symbols-outlined text-display-md";
+          icon.textContent = isPlaying ? "stop" : "play_arrow";
+        }
+      }
+      btn.setAttribute("aria-busy", String(isLoading));
+    }
+
+    const list = root.querySelector("#track-list");
+    if (list) {
+      list.querySelectorAll(".track-row").forEach(row => {
+        const overlay = row.querySelector(".wf-row-preview-overlay");
+        if (!overlay) return;
+        const active = row.dataset.trackId === previewTrackId && previewState !== "idle";
+        if (!active) {
+          overlay.hidden = true;
+          overlay.innerHTML = "";
+          return;
+        }
+        overlay.hidden = false;
+        if (previewState === "loading") {
+          overlay.innerHTML = `<span class="wf-spinner" aria-hidden="true"></span><span class="font-label text-[11px] uppercase tracking-wider text-electric-cyan">Loading</span>`;
+        } else if (previewState === "playing") {
+          overlay.innerHTML = `<span class="wf-eq" aria-hidden="true"><span></span><span></span><span></span></span><span class="font-label text-[11px] uppercase tracking-wider text-acid-lime">Preview</span>`;
+        }
+      });
+    }
+  }
+
+  function updatePreviewButtonIcon() {
+    updatePreviewVisuals();
+  }
 
   function stopPreviewImmediate() {
+    clearTimeout(previewHoverTimer);
     clearTimeout(previewFadeTimer);
+    clearTimeout(previewStopTimer);
     if (previewSource) {
       try { previewSource.stop(); } catch { /* already stopped */ }
       try { previewSource.disconnect(); } catch { /* ignore */ }
@@ -153,12 +205,15 @@ export function mountHomeView(root, {
       previewGain = null;
     }
     previewTrackId = null;
-    updatePreviewButtonIcon();
+    previewState = "idle";
+    updatePreviewVisuals();
   }
 
   function fadeOutPreview(durationSec = 0.25) {
     previewToken++;
+    clearTimeout(previewHoverTimer);
     clearTimeout(previewFadeTimer);
+    clearTimeout(previewStopTimer);
     const src = previewSource;
     const gain = previewGain;
     const ctx = audio();
@@ -186,10 +241,13 @@ export function mountHomeView(root, {
     }
   });
 
-  function updatePreviewButtonIcon() {
-    const icon = root.querySelector("#inspector-preview-icon");
-    if (!icon) return;
-    icon.textContent = previewTrackId && previewTrackId === homeState.selectedId ? "stop" : "play_arrow";
+  function scheduleHoverPreview(track, delayMs = 150) {
+    clearTimeout(previewHoverTimer);
+    if (!track || closed) return;
+    if (previewTrackId === track.id && previewState === "playing") return;
+    previewHoverTimer = setTimeout(() => {
+      if (!closed) void startHoverPreview(track);
+    }, delayMs);
   }
 
   async function startHoverPreview(track) {
@@ -198,15 +256,20 @@ export function mountHomeView(root, {
     const token = ++previewToken;
     stopPreviewImmediate();
     previewTrackId = track.id;
-    updatePreviewButtonIcon();
+    previewState = "loading";
+    updatePreviewVisuals();
 
     try {
       const ctx = await unlockAudio();
       if (closed || token !== previewToken) return;
 
-      let buffer = previewAudioCache.get(track.id);
+      const usingSnippet = Boolean(track.previewUrl);
+      const cacheKey = usingSnippet ? `preview:${track.id}` : `full:${track.id}`;
+      let buffer = previewAudioCache.get(cacheKey);
       if (!buffer) {
-        if (track.audioUrl) {
+        if (track.previewUrl) {
+          buffer = await fetchAndDecodeAudio(track.previewUrl, ctx, {});
+        } else if (track.audioUrl) {
           buffer = await fetchAndDecodeAudio(track.audioUrl, ctx, {
             pans: track.pans || [],
             vols: track.vols || [],
@@ -224,12 +287,13 @@ export function mountHomeView(root, {
           const decoded = await ctx.decodeAudioData(oggFromMogg(loaded.mogg));
           buffer = downmix(ctx, decoded, song);
         } else {
+          stopPreviewImmediate();
           return;
         }
         if (closed || token !== previewToken) return;
-        previewAudioCache.set(track.id, buffer);
+        previewAudioCache.set(cacheKey, buffer);
         // Limit cache size so memory stays modest.
-        if (previewAudioCache.size > 6) {
+        if (previewAudioCache.size > (usingSnippet ? 18 : 6)) {
           const oldest = previewAudioCache.keys().next().value;
           previewAudioCache.delete(oldest);
         }
@@ -239,11 +303,12 @@ export function mountHomeView(root, {
       const src = ctx.createBufferSource();
       const gain = ctx.createGain();
       src.buffer = buffer;
-      const startOffset = Math.max(0, buffer.duration * 0.5);
+      const startOffset = usingSnippet ? 0 : Math.max(0, buffer.duration * 0.5);
+      const maxPlaySec = usingSnippet ? Math.min(12, buffer.duration) : Math.min(10, Math.max(2, buffer.duration - startOffset));
       const targetVol = getEffectiveVolume() * 0.85;
       const now = ctx.currentTime;
       gain.gain.setValueAtTime(0, now);
-      gain.gain.linearRampToValueAtTime(targetVol, now + 0.45);
+      gain.gain.linearRampToValueAtTime(targetVol, now + 0.35);
       src.connect(gain);
       gain.connect(ctx.destination);
       src.onended = () => {
@@ -253,11 +318,20 @@ export function mountHomeView(root, {
       previewSource = src;
       previewGain = gain;
       previewTrackId = track.id;
-      updatePreviewButtonIcon();
+      previewState = "playing";
+      updatePreviewVisuals();
+
+      // Automatically fade out after 10s for full audio fallbacks
+      if (!usingSnippet && maxPlaySec > 1) {
+        previewStopTimer = setTimeout(() => {
+          if (previewSource === src) fadeOutPreview(0.6);
+        }, Math.max(800, (maxPlaySec - 0.6) * 1000));
+      }
     } catch {
       if (token === previewToken) {
         previewTrackId = null;
-        updatePreviewButtonIcon();
+        previewState = "idle";
+        updatePreviewVisuals();
       }
     }
   }
@@ -435,14 +509,17 @@ export function mountHomeView(root, {
 
               <!-- Action Row -->
               <footer class="flex flex-wrap items-stretch gap-gutter-md">
-                <button id="inspector-preview-btn" type="button" aria-label="Preview song" title="Preview from 50%" class="w-20 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
+                <button id="inspector-preview-btn" type="button" aria-label="Preview song" title="Preview song snippet" class="w-16 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
                   <span id="inspector-preview-icon" class="material-symbols-outlined text-display-md" aria-hidden="true">play_arrow</span>
                 </button>
-                <button id="inspector-edit-btn" type="button" aria-label="Open chart editor" title="Chart editor" class="w-20 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
-                  <span class="material-symbols-outlined text-display-md" aria-hidden="true">edit</span>
+                <button id="inspector-highscores-btn" type="button" aria-label="View highscores" title="Highscores (Top 100)" class="w-16 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-acid-lime border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-acid-lime transition-colors duration-state-change ease-state-change">
+                  <span class="material-symbols-outlined text-headline-lg" aria-hidden="true">emoji_events</span>
                 </button>
-                <button id="inspector-queue-btn" type="button" aria-label="Add to queue" title="Add to queue" class="w-20 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:border-acid-lime hover:text-acid-lime transition-colors duration-state-change ease-state-change">
-                  <span class="material-symbols-outlined text-display-md" aria-hidden="true">playlist_add</span>
+                <button id="inspector-edit-btn" type="button" aria-label="Open chart editor" title="Chart editor" class="w-16 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
+                  <span class="material-symbols-outlined text-headline-lg" aria-hidden="true">edit</span>
+                </button>
+                <button id="inspector-queue-btn" type="button" aria-label="Add to queue" title="Add to queue" class="w-16 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:border-acid-lime hover:text-acid-lime transition-colors duration-state-change ease-state-change">
+                  <span class="material-symbols-outlined text-headline-lg" aria-hidden="true">playlist_add</span>
                 </button>
                 <button id="inspector-play-btn" type="button" class="flex-1 min-w-[10rem] h-20 inline-flex items-center justify-center gap-gutter-sm px-gutter-xl bg-acid-lime text-dark-background rounded-sm cyber-glow-lime font-label text-headline-md hover:bg-dark-primary transition-colors duration-state-change ease-state-change">
                   <span>Play song →</span>
@@ -651,6 +728,7 @@ export function mountHomeView(root, {
             <input name="midiUrl" type="url" required maxlength="1024" placeholder="MIDI chart URL (https://.../chart.mid) *" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm focus:border-acid-lime focus:ring-0">
             <input name="coverArtUrl" type="url" maxlength="1024" placeholder="Cover art URL (https://.../cover.png)" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm focus:border-acid-lime focus:ring-0">
             <input name="audioUrl" type="url" maxlength="1024" placeholder="Audio URL (https://.../audio.ogg)" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm focus:border-acid-lime focus:ring-0">
+            <input name="previewUrl" type="url" maxlength="1024" placeholder="Preview 10s snippet URL (https://.../preview.ogg)" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm focus:border-acid-lime focus:ring-0">
             <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
               <span class="font-body text-body-sm text-dark-on-surface-variant">Parts:
                 <label class="ml-2"><input type="checkbox" name="part_lead" checked> Lead</label>
@@ -862,10 +940,11 @@ export function mountHomeView(root, {
       return `
         <div role="button" tabindex="0" data-track-id="${esc(t.id)}"
           class="track-row group relative flex items-stretch justify-between ${borderClass} rounded-md overflow-hidden transition-colors duration-state-change ease-state-change cursor-pointer">
-          <div${artSlotAttr} class="w-28 sm:w-32 shrink-0 self-stretch bg-dark-surface-container-lowest border-r border-border-subtle flex items-center justify-center overflow-hidden">
+          <div${artSlotAttr} class="relative w-28 sm:w-32 shrink-0 self-stretch bg-dark-surface-container-lowest border-r border-border-subtle flex items-center justify-center overflow-hidden">
             ${renderArtwork(currentArt, t.title)}
+            <div class="wf-row-preview-overlay wf-preview-overlay" hidden></div>
           </div>
-          <div class="flex-1 min-w-0 flex flex-col justify-between gap-2 p-gutter-md pr-14">
+          <div class="flex-1 min-w-0 flex flex-col justify-between gap-2 p-gutter-md pr-24">
             <div class="flex items-start justify-between gap-2 min-w-0">
               <div class="flex items-center gap-2 min-w-0">
                 <h3 class="font-title text-title-lg text-dark-on-surface truncate m-0">${esc(t.title)}</h3>
@@ -878,10 +957,16 @@ export function mountHomeView(root, {
               ${partBadges}
             </div>
           </div>
-          <button type="button" data-queue-add="${esc(t.id)}" aria-label="Add ${esc(t.title)} to queue" title="Add to queue"
-            class="wf-card-queue-btn opacity-0 group-hover:opacity-100 focus:opacity-100 absolute bottom-2 right-2 w-10 h-10 inline-flex items-center justify-center bg-dark-surface-container-lowest/80 text-acid-lime border border-acid-lime/50 rounded-sm hover:bg-acid-lime hover:text-dark-background transition-all duration-150">
-            <span class="material-symbols-outlined text-headline-md" aria-hidden="true">playlist_add</span>
-          </button>
+          <div class="absolute bottom-2 right-2 flex items-center gap-1.5">
+            <button type="button" data-highscores="${esc(t.id)}" aria-label="Highscores for ${esc(t.title)}" title="Highscores"
+              class="w-9 h-9 inline-flex items-center justify-center bg-dark-surface-container-lowest/90 text-electric-cyan border border-electric-cyan/40 rounded-sm hover:bg-electric-cyan hover:text-dark-background transition-all duration-150">
+              <span class="material-symbols-outlined text-title-lg" aria-hidden="true">emoji_events</span>
+            </button>
+            <button type="button" data-queue-add="${esc(t.id)}" aria-label="Add ${esc(t.title)} to queue" title="Add to queue"
+              class="wf-card-queue-btn w-9 h-9 inline-flex items-center justify-center bg-dark-surface-container-lowest/90 text-acid-lime border border-acid-lime/50 rounded-sm hover:bg-acid-lime hover:text-dark-background transition-all duration-150">
+              <span class="material-symbols-outlined text-title-lg" aria-hidden="true">playlist_add</span>
+            </button>
+          </div>
         </div>
       `;
     }).join("");
@@ -889,13 +974,13 @@ export function mountHomeView(root, {
     list.querySelectorAll(".track-row").forEach(row => {
       const track = tracks.find(t => t.id === row.dataset.trackId);
       row.addEventListener("click", e => {
-        if (e.target.closest("[data-queue-add]")) return;
+        if (e.target.closest("[data-queue-add]") || e.target.closest("[data-highscores]")) return;
         homeState.selectedId = row.dataset.trackId;
         renderTrackList();
         renderInspector();
       });
       row.addEventListener("mouseenter", () => {
-        if (track) startHoverPreview(track);
+        if (track) scheduleHoverPreview(track, 150);
       });
       row.addEventListener("mouseleave", () => {
         fadeOutPreview(0.25);
@@ -909,6 +994,15 @@ export function mountHomeView(root, {
       });
     });
 
+    list.querySelectorAll("[data-highscores]").forEach(btn => {
+      btn.addEventListener("click", e => {
+        e.stopPropagation();
+        const track = tracks.find(t => t.id === btn.dataset.highscores);
+        if (track) openHighscoresModal(track);
+      });
+    });
+
+    updatePreviewVisuals();
     for (const t of items) ensureArtworkLoaded(t);
   }
 
@@ -997,6 +1091,7 @@ export function mountHomeView(root, {
       midiUrl: track.midiUrl || undefined,
       coverArtUrl: track.coverArtUrl || undefined,
       audioUrl: track.audioUrl || undefined,
+      previewUrl: track.previewUrl || undefined,
       pans: track.pans || undefined,
       vols: track.vols || undefined,
       crowd: track.crowd || undefined,
@@ -1265,8 +1360,12 @@ export function mountHomeView(root, {
   el("#inspector-preview-btn").addEventListener("click", () => {
     const t = getSelectedTrack();
     if (!t) return;
-    if (previewTrackId === t.id && previewSource) fadeOutPreview(0.2);
-    else startHoverPreview(t);
+    if (previewTrackId === t.id && (previewSource || previewState === "loading")) fadeOutPreview(0.2);
+    else void startHoverPreview(t);
+  });
+  el("#inspector-highscores-btn").addEventListener("click", () => {
+    const t = getSelectedTrack();
+    if (t) openHighscoresModal(t);
   });
   el("#inspector-edit-btn").addEventListener("click", () => { stopPreviewImmediate(); onOpenEditor(); });
   el("#inspector-queue-btn").addEventListener("click", () => addToQueue(homeState.selectedId));
@@ -1753,6 +1852,7 @@ export function mountHomeView(root, {
       midiUrl: docData.midiUrl || "",
       coverArtUrl: docData.coverArtUrl || "",
       audioUrl: docData.audioUrl || "",
+      previewUrl: docData.previewUrl || "",
       pans: Array.isArray(docData.pans) ? docData.pans : [],
       vols: Array.isArray(docData.vols) ? docData.vols : [],
       crowd: Array.isArray(docData.crowd) ? docData.crowd : [],
@@ -1853,6 +1953,7 @@ export function mountHomeView(root, {
         midiUrl: fd.get("midiUrl"),
         coverArtUrl: fd.get("coverArtUrl"),
         audioUrl: fd.get("audioUrl"),
+        previewUrl: fd.get("previewUrl"),
         parts,
       }, currentUser);
       form.reset();
@@ -1931,6 +2032,208 @@ export function mountHomeView(root, {
   root.addEventListener("click", () => queueMicrotask(syncAdminDeleteVisibility));
   void origRenderInspector;
 
+  // ----- Highscores Modal (Top 100 per instrument/difficulty + user placement) -----
+  const hsDialog = document.createElement("dialog");
+  hsDialog.id = "highscores-modal";
+  hsDialog.setAttribute("aria-labelledby", "hs-modal-title");
+  hsDialog.className = "w-full max-w-3xl bg-dark-surface-container-low text-dark-on-surface border border-electric-cyan/40 rounded-md p-gutter-xl cyber-panel backdrop:bg-dark-scrim/80";
+  hsDialog.innerHTML = `
+    <header class="flex items-start justify-between gap-gutter-md mb-gutter-md">
+      <div class="min-w-0">
+        <span id="hs-modal-eyebrow" class="font-label text-label-sm uppercase tracking-widest text-ember-coral block"></span>
+        <h2 id="hs-modal-title" class="font-display text-headline-lg text-dark-on-surface cyber-text-glow truncate m-0">Highscores<span class="text-acid-lime">.</span></h2>
+      </div>
+      <button type="button" id="hs-close-btn" aria-label="Close highscores dialog" class="inline-flex items-center justify-center w-9 h-9 bg-dark-surface-container text-dark-on-surface-variant border border-border-subtle rounded-sm hover:text-dark-on-surface hover:border-electric-cyan shrink-0">
+        <span class="material-symbols-outlined text-title-lg" aria-hidden="true">close</span>
+      </button>
+    </header>
+
+    <div class="flex flex-wrap items-center justify-between gap-gutter-sm pb-gutter-md border-b border-border-subtle">
+      <div id="hs-instrument-tabs" role="tablist" aria-label="Instrument" class="flex flex-wrap items-center gap-gutter-xs"></div>
+      <div id="hs-difficulty-tabs" role="tablist" aria-label="Difficulty" class="flex flex-wrap items-center gap-gutter-xs"></div>
+    </div>
+
+    <div id="hs-body" class="flex flex-col gap-gutter-xs py-gutter-md max-h-[52vh] overflow-y-auto pr-1"></div>
+
+    <div id="hs-user-footer" hidden class="mt-gutter-sm pt-gutter-md border-t-2 border-acid-lime/50"></div>
+  `;
+  root.append(hsDialog);
+
+  let hsState = { track: null, instrument: "lead", difficulty: "normal", reqId: 0 };
+  hsDialog.querySelector("#hs-close-btn").addEventListener("click", () => hsDialog.close());
+  hsDialog.addEventListener("click", e => { if (e.target === hsDialog) hsDialog.close(); });
+
+  function renderHsTabs() {
+    const t = hsState.track;
+    const partIds = t ? Object.keys(t.parts || {}) : ["lead"];
+    if (!partIds.includes(hsState.instrument)) hsState.instrument = partIds[0] || "lead";
+    const levels = (t?.parts?.[hsState.instrument] || DIFF_ORDER).slice().sort((a, b) => DIFF_ORDER.indexOf(a) - DIFF_ORDER.indexOf(b));
+    if (!levels.includes(hsState.difficulty)) {
+      hsState.difficulty = levels.includes("normal") ? "normal" : (levels[0] || "normal");
+    }
+
+    const instWrap = hsDialog.querySelector("#hs-instrument-tabs");
+    instWrap.innerHTML = partIds.map(p => {
+      const active = p === hsState.instrument;
+      return `<button type="button" role="tab" aria-selected="${active}" data-hs-part="${esc(p)}"
+        class="px-gutter-md py-1 rounded-sm font-label text-label-md border ${active ? "bg-electric-cyan text-dark-background border-electric-cyan" : "bg-dark-surface-container text-dark-on-surface border-border-subtle hover:border-electric-cyan"}">${esc(PART_NAMES[p] || p)}</button>`;
+    }).join("");
+    instWrap.querySelectorAll("[data-hs-part]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        hsState.instrument = btn.dataset.hsPart;
+        renderHsTabs();
+        void refreshHighscoresBoard();
+      });
+    });
+
+    const diffWrap = hsDialog.querySelector("#hs-difficulty-tabs");
+    diffWrap.innerHTML = levels.map(l => {
+      const active = l === hsState.difficulty;
+      return `<button type="button" role="tab" aria-selected="${active}" data-hs-diff="${esc(l)}"
+        class="px-gutter-md py-1 rounded-sm font-label text-label-md border ${active ? "bg-acid-lime text-dark-background border-acid-lime" : "bg-dark-surface-container text-dark-on-surface border-border-subtle hover:border-acid-lime"}">${esc(difficulties[l]?.label || l)}</button>`;
+    }).join("");
+    diffWrap.querySelectorAll("[data-hs-diff]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        hsState.difficulty = btn.dataset.hsDiff;
+        renderHsTabs();
+        void refreshHighscoresBoard();
+      });
+    });
+  }
+
+  async function refreshHighscoresBoard() {
+    const t = hsState.track;
+    const body = hsDialog.querySelector("#hs-body");
+    const footer = hsDialog.querySelector("#hs-user-footer");
+    if (!t) return;
+
+    if (!t.docId) {
+      body.innerHTML = `<div class="p-gutter-lg text-center bg-dark-surface-container-lowest border border-dashed border-border-subtle rounded-sm">
+        <p class="font-body text-body-md text-dark-on-surface-variant m-0">Leaderboards are tracked for Database Catalog songs. Import songs into Firestore to compete on the Top 100!</p>
+      </div>`;
+      footer.hidden = true;
+      return;
+    }
+
+    const reqId = ++hsState.reqId;
+    body.innerHTML = `<div class="flex items-center justify-center gap-gutter-sm py-gutter-xl text-electric-cyan"><span class="wf-spinner"></span><span class="font-body text-body-md">Loading Top 100…</span></div>`;
+    footer.hidden = true;
+
+    const { user } = getAccountState();
+    try {
+      const data = await fetchLeaderboard({
+        songId: t.docId,
+        instrument: hsState.instrument,
+        difficulty: hsState.difficulty,
+        userId: user?.uid || null,
+      });
+      if (closed || reqId !== hsState.reqId) return;
+
+      if (!data.entries.length) {
+        body.innerHTML = `<div class="p-gutter-lg text-center bg-dark-surface-container-lowest border border-dashed border-border-subtle rounded-sm">
+          <p class="font-body text-body-md text-dark-on-surface-variant m-0">No scores recorded yet for ${esc(PART_NAMES[hsState.instrument] || hsState.instrument)} · ${esc(difficulties[hsState.difficulty]?.label || hsState.difficulty)}. Play this song to claim #1!</p>
+        </div>`;
+      } else {
+        body.innerHTML = `
+          <div class="grid grid-cols-[3rem_1fr_auto_auto_auto] gap-gutter-sm px-gutter-md py-1 text-label-sm font-label uppercase text-dark-on-surface-variant">
+            <span>Rank</span><span>Player</span><span class="text-right">Score</span><span class="text-right hidden sm:block w-14">Acc</span><span class="text-right hidden sm:block w-16">Streak</span>
+          </div>
+          ${data.entries.map((entry, idx) => {
+            const rank = idx + 1;
+            const isYou = user?.uid && entry.userId === user.uid;
+            const rowCls = isYou
+              ? "bg-acid-lime/15 border border-acid-lime"
+              : rank === 1
+                ? "bg-dark-surface-container border border-acid-lime/50"
+                : "bg-dark-surface-container-lowest border border-border-subtle";
+            const rankColor = rank === 1 ? "text-acid-lime" : rank <= 3 ? "text-electric-cyan" : "text-dark-on-surface-variant";
+            return `
+              <div class="grid grid-cols-[3rem_1fr_auto_auto_auto] items-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-sm ${rowCls}">
+                <span class="font-mono text-title-md tabular-nums ${rankColor}">#${rank}</span>
+                <div class="flex items-center gap-gutter-sm min-w-0">
+                  ${renderAvatarHtml(entry.avatarUrl, entry.displayName, "w-7 h-7")}
+                  <span class="font-label text-body-md text-dark-on-surface truncate">${esc(entry.displayName || "Player")}${isYou ? ' <span class="text-acid-lime text-label-sm">(You)</span>' : ""}</span>
+                </div>
+                <span class="font-mono text-title-md tabular-nums text-dark-on-surface text-right">${Number(entry.score || 0).toLocaleString()}</span>
+                <span class="font-mono text-body-sm tabular-nums text-electric-cyan text-right hidden sm:block w-14">${Math.round((Number(entry.accuracy) || 0) * 100)}%</span>
+                <span class="font-mono text-body-sm tabular-nums text-dark-on-surface-variant text-right hidden sm:block w-16">${Number(entry.bestStreak || 0)}</span>
+              </div>
+            `;
+          }).join("")}
+        `;
+      }
+
+      // Show pinned footer if signed out, unranked, or outside Top 100
+      if (!user) {
+        footer.hidden = false;
+        footer.innerHTML = `<p class="font-body text-body-sm text-dark-on-surface-variant m-0 text-center">Sign in with Google to save your scores and see your placement.</p>`;
+      } else if (!data.inTop100 && data.userEntry) {
+        const behindText = data.pointsBehind100 !== null
+          ? `${data.pointsBehind100.toLocaleString()} pts behind Top 100`
+          : data.pointsBehind1 !== null
+            ? `${data.pointsBehind1.toLocaleString()} pts behind #1`
+            : "";
+        footer.hidden = false;
+        footer.innerHTML = `
+          <div class="flex flex-col gap-1">
+            <span class="font-label text-label-sm uppercase text-electric-cyan">Your placement</span>
+            <div class="grid grid-cols-[3.5rem_1fr_auto_auto] items-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-sm bg-acid-lime/10 border border-acid-lime/60">
+              <span class="font-mono text-title-md tabular-nums text-acid-lime">#${data.userRank}</span>
+              <div class="flex items-center gap-gutter-sm min-w-0">
+                ${renderAvatarHtml(data.userEntry.avatarUrl, data.userEntry.displayName, "w-7 h-7")}
+                <div class="min-w-0">
+                  <div class="font-label text-body-md text-dark-on-surface truncate">${esc(data.userEntry.displayName || "You")}</div>
+                  ${behindText ? `<div class="font-body text-body-sm text-dark-on-surface-variant">${esc(behindText)}</div>` : ""}
+                </div>
+              </div>
+              <span class="font-mono text-title-md tabular-nums text-dark-on-surface text-right">${Number(data.userEntry.score || 0).toLocaleString()}</span>
+              <span class="font-mono text-body-sm tabular-nums text-electric-cyan text-right">${Math.round((Number(data.userEntry.accuracy) || 0) * 100)}%</span>
+            </div>
+          </div>
+        `;
+      } else if (!data.userEntry) {
+        footer.hidden = false;
+        footer.innerHTML = `<p class="font-body text-body-sm text-dark-on-surface-variant m-0 text-center">You haven't set a score on this chart yet. Play it to claim your spot!</p>`;
+      } else {
+        footer.hidden = false;
+        footer.innerHTML = `<p class="font-label text-label-md text-acid-lime m-0 text-center">You are currently ranked #${data.userRank} on this chart!</p>`;
+      }
+    } catch (err) {
+      if (closed || reqId !== hsState.reqId) return;
+      body.innerHTML = `<p class="font-body text-body-sm text-dark-error m-0 py-4 text-center">Could not load leaderboard: ${esc(err?.message || err)}</p>`;
+    }
+  }
+
+  function openHighscoresModal(track, preferredPart, preferredDiff) {
+    if (!track) return;
+    stopPreviewImmediate();
+    hsState = {
+      track,
+      instrument: preferredPart || homeState.selectedPart || Object.keys(track.parts || {})[0] || "lead",
+      difficulty: preferredDiff || homeState.selectedDifficulty || "normal",
+      reqId: hsState.reqId + 1,
+    };
+    hsDialog.querySelector("#hs-modal-eyebrow").textContent = track.artist || "";
+    hsDialog.querySelector("#hs-modal-title").textContent = `${track.title} — Highscores`;
+    renderHsTabs();
+    if (!hsDialog.open) hsDialog.showModal();
+    void refreshHighscoresBoard();
+  }
+
+  const openHsEventHandler = e => {
+    const { docId, instrument, difficulty } = e.detail || {};
+    if (!docId) return;
+    const track = tracks.find(t => t.docId === docId || t.songId === docId);
+    if (track) openHighscoresModal(track, instrument, difficulty);
+  };
+  window.addEventListener("webfest:open-highscores", openHsEventHandler);
+
+  const unsubProfileSync = subscribeAccount(() => {
+    if (!closed && hsDialog.open && hsState.track) {
+      void refreshHighscoresBoard();
+    }
+  });
+
   renderSourceCounts();
   renderQueue();
   renderPlaylists();
@@ -1946,7 +2249,9 @@ export function mountHomeView(root, {
     stopPreviewImmediate();
     unsubVolume();
     unsubAuth();
+    unsubProfileSync();
     patchedAuthCheck();
+    window.removeEventListener("webfest:open-highscores", openHsEventHandler);
     document.removeEventListener("click", docClickHandler);
     document.removeEventListener("keydown", rebindKeyHandler, true);
   };

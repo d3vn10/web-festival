@@ -511,6 +511,8 @@ export async function loadLibraryChart(entry, audio) {
     if (!buffer) throw new Error("This song has no audio link configured yet.");
     return {
       origin: "song-library",
+      docId: entry.docId || "",
+      songId: entry.songId || entry.docId || "",
       title: entry.title,
       bpm: loaded.bpm || entry.bpm || 120,
       instrument: entry.instrument,

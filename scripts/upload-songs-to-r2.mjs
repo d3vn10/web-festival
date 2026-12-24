@@ -19,7 +19,9 @@
  *   R2_PREFIX              Key prefix inside bucket (default: "songs")
  */
 
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { deflateSync } from "node:zlib";
 import { HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
@@ -293,6 +295,61 @@ async function uploadBuffer({ client, bucket, publicUrl }, key, body, contentTyp
   return `${publicUrl}/${key.split("/").map(encodeURIComponent).join("/")}`;
 }
 
+function detectFfmpeg() {
+  try {
+    execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function createPreviewSnippet(audioBytes, durationSec) {
+  const workDir = await mkdtemp(join(tmpdir(), "webfest-preview-"));
+  const inPath = join(workDir, "input.ogg");
+  const outOgg = join(workDir, "preview.ogg");
+  const outMp3 = join(workDir, "preview.mp3");
+  const startSec = Number.isFinite(durationSec) && durationSec > 16 ? Math.max(0, Math.round((durationSec / 2 - 5) * 10) / 10) : 0;
+  const clipLen = 10;
+  const fadeFilter = "afade=t=in:st=0:d=0.4,afade=t=out:st=8.8:d=1.2";
+
+  try {
+    await writeFile(inPath, audioBytes);
+    try {
+      execFileSync("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-ss", String(startSec),
+        "-t", String(clipLen),
+        "-i", inPath,
+        "-ac", "2", "-ar", "44100",
+        "-af", fadeFilter,
+        "-c:a", "libvorbis", "-q:a", "2",
+        outOgg,
+      ]);
+      const bytes = await readFile(outOgg);
+      if (bytes.length > 0) return { bytes, ext: "ogg", contentType: "audio/ogg" };
+    } catch {
+      // Fallback to MP3 if libvorbis encoder is unavailable.
+    }
+
+    execFileSync("ffmpeg", [
+      "-y", "-hide_banner", "-loglevel", "error",
+      "-ss", String(startSec),
+      "-t", String(clipLen),
+      "-i", inPath,
+      "-ac", "2", "-ar", "44100",
+      "-af", fadeFilter,
+      "-c:a", "libmp3lame", "-b:a", "96k",
+      outMp3,
+    ]);
+    const mp3Bytes = await readFile(outMp3);
+    if (mp3Bytes.length > 0) return { bytes: mp3Bytes, ext: "mp3", contentType: "audio/mpeg" };
+    return null;
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const folder = resolve(args.folder);
@@ -307,6 +364,13 @@ async function main() {
     return;
   }
   console.log(`Found ${files.length} package(s).${args.dryRun ? " [DRY RUN]" : ""}`);
+
+  const hasFfmpeg = detectFfmpeg();
+  if (!hasFfmpeg) {
+    console.log("! ffmpeg not found — skipping 10s preview snippets (install ffmpeg for faster hover previews).");
+  } else {
+    console.log("✓ ffmpeg detected — generating 10s middle preview snippets.");
+  }
 
   const usedIds = new Set();
   const manifest = [];
@@ -341,11 +405,28 @@ async function main() {
         }
 
         let audioUrl = "";
+        let previewUrl = "";
         if (song.audioBytes) {
           const audioKey = `${prefix}/${docId}/audio.ogg`;
           audioUrl = args.dryRun
             ? `${basePublic}/${audioKey}`
             : await uploadBuffer(r2, audioKey, song.audioBytes, "audio/ogg", args.skipExisting);
+
+          if (hasFfmpeg) {
+            try {
+              if (args.dryRun) {
+                previewUrl = `${basePublic}/${prefix}/${docId}/preview.ogg`;
+              } else {
+                const snippet = await createPreviewSnippet(song.audioBytes, song.length);
+                if (snippet) {
+                  const previewKey = `${prefix}/${docId}/preview.${snippet.ext}`;
+                  previewUrl = await uploadBuffer(r2, previewKey, snippet.bytes, snippet.contentType, args.skipExisting);
+                }
+              }
+            } catch (previewErr) {
+              console.warn(`  ! Could not generate preview for "${song.title}": ${previewErr.message}`);
+            }
+          }
         }
 
         manifest.push({
@@ -362,6 +443,7 @@ async function main() {
           midiUrl,
           coverArtUrl,
           audioUrl,
+          previewUrl,
           pans: song.pans,
           vols: song.vols,
           crowd: song.crowd,

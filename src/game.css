@@ -589,3 +589,53 @@ dd { margin: 6px 0 0; font-weight: 750; font-size: 1.5rem; }
   max-height: calc(100svh - 48px);
   overflow-y: auto;
 }
+
+/* === Preview Loading Spinner & Equalizer === */
+@keyframes wf-spin {
+  to { transform: rotate(360deg); }
+}
+.wf-spinner {
+  width: 22px;
+  height: 22px;
+  border: 2.5px solid rgba(86, 214, 232, 0.25);
+  border-top-color: #B8F146;
+  border-radius: 9999px;
+  animation: wf-spin 0.7s linear infinite;
+}
+.wf-spinner-sm {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+}
+@keyframes wf-eq-bar {
+  0%, 100% { height: 5px; }
+  50% { height: 18px; }
+}
+.wf-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 18px;
+}
+.wf-eq span {
+  width: 3px;
+  height: 6px;
+  border-radius: 1px;
+  background: #B8F146;
+  animation: wf-eq-bar 0.75s ease-in-out infinite;
+}
+.wf-eq span:nth-child(2) { animation-delay: 0.15s; background: #56D6E8; }
+.wf-eq span:nth-child(3) { animation-delay: 0.3s; }
+.wf-preview-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: rgba(9, 15, 19, 0.68);
+  backdrop-filter: blur(2px);
+  pointer-events: none;
+}
+

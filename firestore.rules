@@ -10,6 +10,19 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidScoreKey(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidChartKey(key) {
+      return key is string && key.size() >= 5 && key.size() <= 20 &&
+        key.matches('^(lead|bass|drums|keys|vocals)_(easy|normal|hard|expert)$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -42,6 +55,15 @@ service cloud.firestore {
       return !(field in data) || data[field] == null || data[field] == '' || isValidUrl(data[field]);
     }
 
+    function isValidAvatar(value) {
+      return value is string && value.size() <= 512 && (
+        value == '' ||
+        value.matches('^preset:[a-z0-9_\\-]{1,32}$') ||
+        value.matches('^https?://.*') ||
+        value.matches('^/.*')
+      );
+    }
+
     function isValidNumberList(data, field) {
       return !(field in data) || (
         data[field] is list &&
@@ -62,6 +84,7 @@ service cloud.firestore {
         (!('vocals' in parts) || (parts['vocals'] is list && parts['vocals'].size() <= 4 && (parts['vocals'].size() == 0 || parts['vocals'][0] is string)));
     }
 
+    // ---- Songs ----
     function isValidSongFields(data) {
       return data.keys().hasAll([
           'songId', 'title', 'artist', 'album', 'genre',
@@ -70,7 +93,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'songId', 'title', 'artist', 'album', 'genre', 'year',
-          'bpm', 'length', 'parts', 'midiUrl', 'coverArtUrl', 'audioUrl',
+          'bpm', 'length', 'parts', 'midiUrl', 'coverArtUrl', 'audioUrl', 'previewUrl',
           'pans', 'vols', 'crowd', 'sourcePackage', 'visibility',
           'ownerId', 'createdAt', 'updatedAt'
         ]) &&
@@ -86,6 +109,7 @@ service cloud.firestore {
         isValidUrl(data.midiUrl) &&
         isValidOptionalUrl(data, 'coverArtUrl') &&
         isValidOptionalUrl(data, 'audioUrl') &&
+        isValidOptionalUrl(data, 'previewUrl') &&
         isValidNumberList(data, 'pans') &&
         isValidNumberList(data, 'vols') &&
         isValidNumberList(data, 'crowd') &&
@@ -110,24 +134,326 @@ service cloud.firestore {
         data.updatedAt == request.time;
     }
 
+    // ---- Profiles (public display name + avatar only; zero PII) ----
+    function isValidProfileFields(data, userId) {
+      return data.keys().hasAll(['userId', 'displayName', 'avatarUrl', 'visibility', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'displayName', 'avatarUrl', 'visibility', 'createdAt', 'updatedAt']) &&
+        data.userId == userId &&
+        isValidId(data.userId) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32 &&
+        isValidAvatar(data.avatarUrl) &&
+        data.visibility in ['public'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProfileCreate(data, userId) {
+      return isValidProfileFields(data, userId) &&
+        data.userId == request.auth.uid &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidProfileUpdate(data, userId) {
+      return isValidProfileFields(data, userId) &&
+        data.userId == existing().userId &&
+        data.createdAt == existing().createdAt &&
+        data.updatedAt == request.time;
+    }
+
+    // ---- Leaderboard Score Entries ----
+    function isValidScoreFields(data, songId, chartKey, userId) {
+      return data.keys().hasAll([
+          'userId', 'songId', 'songTitle', 'instrument', 'difficulty',
+          'displayName', 'avatarUrl', 'score', 'accuracy', 'bestStreak',
+          'hits', 'perfect', 'totalNotes', 'visibility', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'songId', 'songTitle', 'instrument', 'difficulty',
+          'displayName', 'avatarUrl', 'score', 'accuracy', 'bestStreak',
+          'hits', 'perfect', 'totalNotes', 'visibility', 'createdAt', 'updatedAt'
+        ]) &&
+        data.userId == userId &&
+        isValidId(data.userId) &&
+        data.songId == songId &&
+        isValidId(data.songId) &&
+        data.songTitle is string && data.songTitle.size() >= 1 && data.songTitle.size() <= 240 &&
+        data.instrument in ['lead', 'bass', 'drums', 'keys', 'vocals'] &&
+        data.difficulty in ['easy', 'normal', 'hard', 'expert'] &&
+        (data.instrument + '_' + data.difficulty) == chartKey &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32 &&
+        isValidAvatar(data.avatarUrl) &&
+        data.score is int && data.score >= 0 && data.score <= 10000000 &&
+        data.accuracy is number && data.accuracy >= 0 && data.accuracy <= 1 &&
+        data.bestStreak is int && data.bestStreak >= 0 && data.bestStreak <= 100000 &&
+        data.hits is int && data.hits >= 0 && data.hits <= 100000 &&
+        data.perfect is int && data.perfect >= 0 && data.perfect <= 100000 &&
+        data.totalNotes is int && data.totalNotes >= 0 && data.totalNotes <= 100000 &&
+        data.hits <= data.totalNotes &&
+        data.perfect <= data.hits &&
+        data.visibility in ['public'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScoreCreate(data, songId, chartKey, userId) {
+      return isValidScoreFields(data, songId, chartKey, userId) &&
+        data.userId == request.auth.uid &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidScoreUpdate(data, songId, chartKey, userId) {
+      return isValidScoreFields(data, songId, chartKey, userId) &&
+        data.userId == existing().userId &&
+        data.songId == existing().songId &&
+        data.instrument == existing().instrument &&
+        data.difficulty == existing().difficulty &&
+        data.createdAt == existing().createdAt &&
+        data.updatedAt == request.time;
+    }
+
+    // ---- Top Scores (#1 Holder Index) ----
+    function isValidTopScoreFields(data, scoreKey) {
+      return data.keys().hasAll([
+          'songId', 'songTitle', 'instrument', 'difficulty',
+          'holderId', 'displayName', 'avatarUrl',
+          'score', 'accuracy', 'bestStreak', 'visibility', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'songId', 'songTitle', 'instrument', 'difficulty',
+          'holderId', 'displayName', 'avatarUrl',
+          'score', 'accuracy', 'bestStreak', 'visibility', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.songId) &&
+        data.songTitle is string && data.songTitle.size() >= 1 && data.songTitle.size() <= 240 &&
+        data.instrument in ['lead', 'bass', 'drums', 'keys', 'vocals'] &&
+        data.difficulty in ['easy', 'normal', 'hard', 'expert'] &&
+        (data.songId + '__' + data.instrument + '__' + data.difficulty) == scoreKey &&
+        isValidId(data.holderId) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32 &&
+        isValidAvatar(data.avatarUrl) &&
+        data.score is int && data.score >= 0 && data.score <= 10000000 &&
+        data.accuracy is number && data.accuracy >= 0 && data.accuracy <= 1 &&
+        data.bestStreak is int && data.bestStreak >= 0 && data.bestStreak <= 100000 &&
+        data.visibility in ['public'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTopScoreCreate(data, scoreKey) {
+      return isValidTopScoreFields(data, scoreKey) &&
+        data.holderId == request.auth.uid &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidTopScoreUpdate(data, scoreKey) {
+      return isValidTopScoreFields(data, scoreKey) &&
+        data.songId == existing().songId &&
+        data.instrument == existing().instrument &&
+        data.difficulty == existing().difficulty &&
+        data.createdAt == existing().createdAt &&
+        data.updatedAt == request.time;
+    }
+
+    // ---- Multiplayer Rooms (max 4 players) ----
+    function isValidRoomFields(data, code) {
+      return data.keys().hasAll(['code', 'hostId', 'status', 'memberIds', 'players', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'code', 'hostId', 'status', 'memberIds', 'players',
+          'selectedSongId', 'selectedSongTitle', 'selectedInstrument', 'selectedDifficulty',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.code == code &&
+        isValidRoomCode(data.code) &&
+        isValidId(data.hostId) &&
+        data.status in ['waiting', 'playing'] &&
+        data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 4 &&
+        data.memberIds[0] is string &&
+        data.players is map && data.players.keys().size() >= 1 && data.players.keys().size() <= 4 &&
+        data.hostId in data.memberIds &&
+        (!('selectedSongId' in data) || data.selectedSongId == '' || isValidId(data.selectedSongId)) &&
+        (!('selectedSongTitle' in data) || (data.selectedSongTitle is string && data.selectedSongTitle.size() <= 240)) &&
+        (!('selectedInstrument' in data) || data.selectedInstrument in ['lead', 'bass', 'drums', 'keys', 'vocals']) &&
+        (!('selectedDifficulty' in data) || data.selectedDifficulty in ['easy', 'normal', 'hard', 'expert']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoomPlayerSelf(data) {
+      return (request.auth.uid in data.players) &&
+        data.players[request.auth.uid] is map &&
+        data.players[request.auth.uid].keys().hasAll(['name', 'avatarUrl', 'ready']) &&
+        data.players[request.auth.uid].keys().hasOnly(['name', 'avatarUrl', 'ready']) &&
+        data.players[request.auth.uid].name is string &&
+        data.players[request.auth.uid].name.size() >= 1 &&
+        data.players[request.auth.uid].name.size() <= 32 &&
+        isValidAvatar(data.players[request.auth.uid].avatarUrl) &&
+        data.players[request.auth.uid].ready is bool;
+    }
+
+    function isValidRoomCreate(data, code) {
+      return isValidRoomFields(data, code) &&
+        data.hostId == request.auth.uid &&
+        data.status == 'waiting' &&
+        data.memberIds.size() == 1 &&
+        data.memberIds[0] == request.auth.uid &&
+        data.players.keys().hasOnly([request.auth.uid]) &&
+        isValidRoomPlayerSelf(data) &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    // ---- Collection Match Blocks ----
     match /songs/{songId} {
-      // Public song catalog reads/queries; only published entries are listable.
       allow get: if isValidId(songId) && (isAdmin() || (resource != null && existing().visibility == 'public'));
       allow list: if existing().visibility == 'public';
 
-      // Writes restricted to verified admins with full schema & timestamp checks.
       allow create: if isAdmin() && isValidId(songId) && isValidSongCreate(incoming());
       allow update: if isAdmin() && isValidId(songId) && isValidSongUpdate(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'songId', 'title', 'artist', 'album', 'genre', 'year',
-          'bpm', 'length', 'parts', 'midiUrl', 'coverArtUrl', 'audioUrl',
+          'bpm', 'length', 'parts', 'midiUrl', 'coverArtUrl', 'audioUrl', 'previewUrl',
           'pans', 'vols', 'crowd', 'sourcePackage', 'visibility', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(songId);
+
+      match /leaderboards/{chartKey}/entries/{userId} {
+        allow get: if isValidId(songId) && isValidChartKey(chartKey) && isValidId(userId) &&
+          ((resource != null && existing().visibility == 'public') || (isSignedIn() && request.auth.uid == userId));
+        allow list: if existing().visibility == 'public';
+
+        allow create: if isVerified() &&
+          isValidId(songId) && isValidChartKey(chartKey) && isValidId(userId) &&
+          request.auth.uid == userId &&
+          isValidScoreCreate(incoming(), songId, chartKey, userId) &&
+          exists(/databases/$(database)/documents/songs/$(songId));
+
+        allow update: if isVerified() &&
+          isValidId(songId) && isValidChartKey(chartKey) && isValidId(userId) &&
+          request.auth.uid == userId &&
+          isValidScoreUpdate(incoming(), songId, chartKey, userId) && (
+            (incoming().score > existing().score &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'displayName', 'avatarUrl', 'songTitle', 'score', 'accuracy',
+                'bestStreak', 'hits', 'perfect', 'totalNotes', 'updatedAt'
+              ])) ||
+            (incoming().score == existing().score && incoming().accuracy > existing().accuracy &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'displayName', 'avatarUrl', 'songTitle', 'accuracy',
+                'bestStreak', 'hits', 'perfect', 'totalNotes', 'updatedAt'
+              ])) ||
+            (incoming().score == existing().score && incoming().accuracy == existing().accuracy &&
+              incoming().bestStreak > existing().bestStreak &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'displayName', 'avatarUrl', 'songTitle', 'bestStreak',
+                'hits', 'perfect', 'totalNotes', 'updatedAt'
+              ])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'updatedAt'])
+          );
+
+        allow delete: if isAdmin() && isValidId(songId) && isValidChartKey(chartKey) && isValidId(userId);
+      }
+    }
+
+    match /topScores/{scoreKey} {
+      allow get: if isValidScoreKey(scoreKey) && ((resource != null && existing().visibility == 'public') || isSignedIn());
+      allow list: if existing().visibility == 'public';
+
+      allow create: if isVerified() &&
+        isValidScoreKey(scoreKey) &&
+        isValidTopScoreCreate(incoming(), scoreKey) &&
+        exists(/databases/$(database)/documents/songs/$(incoming().songId)) &&
+        getAfter(/databases/$(database)/documents/songs/$(incoming().songId)/leaderboards/$(incoming().instrument + '_' + incoming().difficulty)/entries/$(request.auth.uid)).data.score == incoming().score;
+
+      allow update: if isVerified() &&
+        isValidScoreKey(scoreKey) &&
+        isValidTopScoreUpdate(incoming(), scoreKey) && (
+          (incoming().holderId == request.auth.uid &&
+            incoming().score > existing().score &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'holderId', 'displayName', 'avatarUrl', 'songTitle',
+              'score', 'accuracy', 'bestStreak', 'updatedAt'
+            ]) &&
+            getAfter(/databases/$(database)/documents/songs/$(incoming().songId)/leaderboards/$(incoming().instrument + '_' + incoming().difficulty)/entries/$(request.auth.uid)).data.score == incoming().score) ||
+          (existing().holderId == request.auth.uid &&
+            incoming().holderId == request.auth.uid &&
+            incoming().score == existing().score &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'updatedAt']))
+        );
+
+      allow delete: if isAdmin() && isValidScoreKey(scoreKey);
+    }
+
+    match /profiles/{userId} {
+      allow get: if isValidId(userId) &&
+        ((resource != null && existing().visibility == 'public') || (isSignedIn() && request.auth.uid == userId));
+      allow list: if existing().visibility == 'public';
+
+      allow create: if isVerified() && isValidId(userId) && request.auth.uid == userId && isValidProfileCreate(incoming(), userId);
+      allow update: if isVerified() && isValidId(userId) && request.auth.uid == userId &&
+        isValidProfileUpdate(incoming(), userId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /rooms/{code} {
+      allow get: if isSignedIn() && isValidRoomCode(code);
+      allow list: if isSignedIn() && request.auth.uid in existing().memberIds;
+
+      allow create: if isVerified() && isValidRoomCode(code) && isValidRoomCreate(incoming(), code);
+
+      allow update: if isVerified() && isValidRoomCode(code) &&
+        isValidRoomFields(incoming(), code) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action: Join room (caller not yet in memberIds, room waiting, <=4 members)
+          (!(request.auth.uid in existing().memberIds) &&
+            existing().status == 'waiting' &&
+            existing().memberIds.size() < 4 &&
+            incoming().hostId == existing().hostId &&
+            incoming().status == existing().status &&
+            incoming().memberIds.size() == existing().memberIds.size() + 1 &&
+            incoming().memberIds.hasAll(existing().memberIds) &&
+            request.auth.uid in incoming().memberIds &&
+            incoming().players.diff(existing().players).affectedKeys().hasOnly([request.auth.uid]) &&
+            isValidRoomPlayerSelf(incoming()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'players', 'updatedAt'])) ||
+          // Action: Update own player entry (ready state, display name, avatar)
+          ((request.auth.uid in existing().memberIds) &&
+            incoming().hostId == existing().hostId &&
+            incoming().memberIds == existing().memberIds &&
+            incoming().status == existing().status &&
+            incoming().players.diff(existing().players).affectedKeys().hasOnly([request.auth.uid]) &&
+            isValidRoomPlayerSelf(incoming()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['players', 'updatedAt'])) ||
+          // Action: Leave room (remove self from memberIds & players)
+          ((request.auth.uid in existing().memberIds) &&
+            request.auth.uid != existing().hostId &&
+            incoming().hostId == existing().hostId &&
+            incoming().status == existing().status &&
+            !(request.auth.uid in incoming().memberIds) &&
+            incoming().memberIds.size() == existing().memberIds.size() - 1 &&
+            existing().memberIds.hasAll(incoming().memberIds) &&
+            incoming().players.diff(existing().players).affectedKeys().hasOnly([request.auth.uid]) &&
+            !(request.auth.uid in incoming().players) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'players', 'updatedAt'])) ||
+          // Action: Host selects song / updates status
+          (request.auth.uid == existing().hostId &&
+            incoming().hostId == existing().hostId &&
+            incoming().memberIds == existing().memberIds &&
+            incoming().players == existing().players &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'selectedSongId', 'selectedSongTitle',
+              'selectedInstrument', 'selectedDifficulty', 'updatedAt'
+            ]))
+        );
+
+      allow delete: if isVerified() && isValidRoomCode(code) && existing().hostId == request.auth.uid;
     }
 
     match /admins/{userId} {
-      // Users may check only their own admin marker; never list or mutate from clients.
       allow get: if isSignedIn() && isValidId(userId) && userId == request.auth.uid;
       allow list: if false;
       allow create, update, delete: if false;

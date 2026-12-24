@@ -4,6 +4,8 @@ import { mountTrainingPanel } from "./training-panel.js";
 import { loadLibraryChart, refreshMusicLibrary } from "./song-package.js";
 import { mountHomeView, getAutoStartQueue } from "./home-view.js";
 import { mountHeaderVolumeControl, getEffectiveVolume, subscribeMasterVolume } from "./audio-settings.js";
+import { mountHeaderAuth } from "./header-ui.js";
+import { submitScore } from "./account-service.js";
 
 let createHighway;
 import("./highway-3d.js").then(module => {
@@ -14,31 +16,7 @@ const root = document.querySelector("#game-root");
 const brand = document.querySelector("#wf-brand-btn") || document.querySelector(".brand");
 const headerEl = document.querySelector("#wf-header");
 mountHeaderVolumeControl(document.querySelector("#wf-header-volume"));
-
-const MULTIPLAYER_URL = (import.meta.env?.VITE_MULTIPLAYER_URL || "").trim().replace(/\/+$/, "");
-
-// Conditionally show Multiplayer button only when the configured multiplayer server is reachable.
-(async function probeMultiplayerServer() {
-  const wrap = document.querySelector("#wf-multiplayer-wrap");
-  const onlineRoot = document.querySelector("#online-root");
-  if (!wrap || !onlineRoot) return;
-  const check = async url => {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(1200) });
-      return res.ok && (res.headers.get("content-type") || "").includes("json");
-    } catch {
-      return false;
-    }
-  };
-  let available = await check(`${MULTIPLAYER_URL}/api/online/ping`);
-  if (!available) {
-    available = await check("/api/online/account");
-  }
-  if (available) {
-    wrap.hidden = false;
-    onlineRoot.hidden = false;
-  }
-})();
+mountHeaderAuth(document.querySelector("#wf-header-auth"));
 const colors = ["#ff7b58", "#ffe068", "#c4f35c", "#65dfef", "#ae96ff"];
 const defaults = ["KeyA", "KeyS", "KeyJ", "KeyK", "KeyL"];
 const storageKey = "webfest.laneKeys";
@@ -1806,6 +1784,7 @@ async function finish() {
           <div class="h-full bg-dark-error" style="width:${(missed / denom) * 100}%"></div>
         </div>
       </div>
+      <p id="wf-score-save-status" role="status" class="font-body text-body-sm text-electric-cyan m-0 empty:hidden"></p>
       <div class="flex flex-wrap items-center justify-end gap-gutter-md pt-gutter-sm">
         <button type="button" data-overlay-action="home" class="px-gutter-lg py-gutter-sm bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-lg hover:border-electric-cyan">← Back to Home</button>
         <button type="button" data-overlay-action="replay" class="px-gutter-lg py-gutter-sm bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-lg hover:border-acid-lime">Play again</button>
@@ -1841,6 +1820,41 @@ async function finish() {
       stopRun();
       await playLibraryEntry(nextSongs, closeEditor);
     }, 3000);
+  }
+
+  // Persist personal-best score & #1 crown to Firestore for database catalog songs.
+  const saveStatusEl = overlay.querySelector("#wf-score-save-status");
+  if (!practice && custom?.docId) {
+    if (saveStatusEl) saveStatusEl.textContent = "Saving score…";
+    submitScore({
+      songId: custom.docId,
+      songTitle: finishedTitle,
+      instrument: finishedPart,
+      difficulty: finishedLevel,
+      score: result.score,
+      accuracy: result.accuracy,
+      bestStreak: result.bestStreak,
+      hits: result.hits,
+      perfect: result.perfect,
+      totalNotes: result.totalNotes,
+    }).then(outcome => {
+      if (!saveStatusEl || !saveStatusEl.isConnected) return;
+      if (outcome?.isNewTopScore) {
+        saveStatusEl.className = "font-label text-label-md text-acid-lime m-0";
+        saveStatusEl.textContent = "NEW #1 TOP SCORE! You now hold the crown on this chart.";
+      } else if (outcome?.saved && outcome?.isNewBest) {
+        saveStatusEl.className = "font-label text-label-md text-acid-lime m-0";
+        saveStatusEl.textContent = "New personal best saved to the leaderboard!";
+      } else if (outcome?.reason === "signed_out") {
+        saveStatusEl.textContent = "Sign in with Google to save your score and climb the leaderboard.";
+      } else if (outcome?.reason === "not_better") {
+        saveStatusEl.textContent = `Personal best stays ${Number(outcome.previousBest || 0).toLocaleString()}.`;
+      } else {
+        saveStatusEl.textContent = "";
+      }
+    }).catch(() => {
+      if (saveStatusEl && saveStatusEl.isConnected) saveStatusEl.textContent = "";
+    });
   }
 
   if ((!custom || online) && !practice) window.dispatchEvent(new CustomEvent("webfest:result", { detail: result }));

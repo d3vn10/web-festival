@@ -47,7 +47,7 @@
         },
         "parts": {
           "type": "object",
-          "description": "Map of instrument name (lead, bass, drums, keys) to array of available difficulty keys."
+          "description": "Map of instrument name (lead, bass, drums, keys, vocals) to array of available difficulty keys."
         },
         "midiUrl": {
           "type": "string",
@@ -64,6 +64,11 @@
         "audioUrl": {
           "type": "string",
           "description": "Optional HTTPS or relative URL to the song audio file (.ogg, .mp3, etc.).",
+          "maxLength": 1024
+        },
+        "previewUrl": {
+          "type": "string",
+          "description": "Optional HTTPS or relative URL to a short 10-second preview audio snippet.",
           "maxLength": 1024
         },
         "pans": {
@@ -133,16 +138,316 @@
         }
       },
       "required": ["enabled"]
+    },
+    "Profile": {
+      "title": "Profile",
+      "description": "Public player profile (display name and avatar only; no email or PII).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Player chosen display name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "avatarUrl": {
+          "type": "string",
+          "description": "Avatar preset identifier (preset:id) or HTTPS/relative image URL.",
+          "maxLength": 512
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Profile visibility state.",
+          "enum": ["public"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "avatarUrl",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScoreEntry": {
+      "title": "ScoreEntry",
+      "description": "A player's personal-best score for a single song, instrument, and difficulty.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "songId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "songTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "instrument": {
+          "type": "string",
+          "enum": ["lead", "bass", "drums", "keys", "vocals"]
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": ["easy", "normal", "hard", "expert"]
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "score": {
+          "type": "integer",
+          "description": "Total run score (0..10000000)."
+        },
+        "accuracy": {
+          "type": "number",
+          "description": "Hit accuracy ratio (0..1)."
+        },
+        "bestStreak": {
+          "type": "integer",
+          "description": "Longest note streak in the run."
+        },
+        "hits": {
+          "type": "integer",
+          "description": "Total notes hit."
+        },
+        "perfect": {
+          "type": "integer",
+          "description": "Total perfect hits."
+        },
+        "totalNotes": {
+          "type": "integer",
+          "description": "Total notes in the chart."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "songId",
+        "songTitle",
+        "instrument",
+        "difficulty",
+        "displayName",
+        "avatarUrl",
+        "score",
+        "accuracy",
+        "bestStreak",
+        "hits",
+        "perfect",
+        "totalNotes",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TopScore": {
+      "title": "TopScore",
+      "description": "Current #1 leaderboard holder for a given song, instrument, and difficulty.",
+      "type": "object",
+      "properties": {
+        "songId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "songTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "instrument": {
+          "type": "string",
+          "enum": ["lead", "bass", "drums", "keys", "vocals"]
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": ["easy", "normal", "hard", "expert"]
+        },
+        "holderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "score": {
+          "type": "integer"
+        },
+        "accuracy": {
+          "type": "number"
+        },
+        "bestStreak": {
+          "type": "integer"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "songId",
+        "songTitle",
+        "instrument",
+        "difficulty",
+        "holderId",
+        "displayName",
+        "avatarUrl",
+        "score",
+        "accuracy",
+        "bestStreak",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Room": {
+      "title": "Room",
+      "description": "Multiplayer room lobby supporting up to 4 players.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "hostId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "playing"]
+        },
+        "memberIds": {
+          "type": "array",
+          "description": "Up to 4 member Firebase Auth UIDs."
+        },
+        "players": {
+          "type": "object",
+          "description": "Map of UID to { name, avatarUrl, ready } (max 4 entries)."
+        },
+        "selectedSongId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "selectedSongTitle": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "selectedInstrument": {
+          "type": "string",
+          "enum": ["lead", "bass", "drums", "keys", "vocals"]
+        },
+        "selectedDifficulty": {
+          "type": "string",
+          "enum": ["easy", "normal", "hard", "expert"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "hostId",
+        "status",
+        "memberIds",
+        "players",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/songs/{songId}": {
       "schema": { "$ref": "#/entities/Song" },
-      "description": "Public song catalog storing metadata and URLs to cover art, MIDI chart, and audio assets."
+      "description": "Public song catalog storing metadata and URLs to cover art, MIDI chart, audio, and preview assets."
     },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/Admin" },
       "description": "Trusted admin allowlist documents; read-only to self, managed out-of-band."
+    },
+    "/profiles/{userId}": {
+      "schema": { "$ref": "#/entities/Profile" },
+      "description": "Public player profiles with display name and avatar only (no email or PII)."
+    },
+    "/songs/{songId}/leaderboards/{chartKey}/entries/{userId}": {
+      "schema": { "$ref": "#/entities/ScoreEntry" },
+      "description": "Personal-best score per user for each song + instrument + difficulty combination."
+    },
+    "/topScores/{scoreKey}": {
+      "schema": { "$ref": "#/entities/TopScore" },
+      "description": "Current #1 record holder per song/instrument/difficulty for fast profile top-scores queries."
+    },
+    "/rooms/{code}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Lightweight multiplayer room lobbies for signed-in users (max 4 players)."
     }
   }
 }

@@ -89,6 +89,7 @@ export function sanitizeSongInput(input) {
 
   const coverArtUrl = input.coverArtUrl ? normalizeUrl(input.coverArtUrl) : "";
   const audioUrl = input.audioUrl ? normalizeUrl(input.audioUrl) : "";
+  const previewUrl = input.previewUrl ? normalizeUrl(input.previewUrl) : "";
   const parts = normalizeParts(input.parts);
   if (!Object.keys(parts).length) {
     throw new Error("At least one instrument part (lead, bass, drums, keys, or vocals) is required.");
@@ -118,6 +119,7 @@ export function sanitizeSongInput(input) {
     midiUrl,
     coverArtUrl,
     audioUrl,
+    previewUrl,
     pans: normalizeNumberList(input.pans),
     vols: normalizeNumberList(input.vols),
     crowd: normalizeNumberList(input.crowd),
