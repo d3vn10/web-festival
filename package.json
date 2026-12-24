@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --host 0.0.0.0 --port 3000",
     "server": "node dev-server.mjs",
     "online": "node online-server.mjs",
     "catalog": "node scripts/build-music-catalog.mjs",

@@ -1,7 +1,7 @@
 import { instruments, difficulties } from './src/music.js';
 import { createTeammateHighways } from './teammate-highways.mjs';
 
-const MULTIPLAYER_URL = (import.meta.env?.VITE_MULTIPLAYER_URL || 'http://127.0.0.1:4174').trim().replace(/\/+$/, '');
+const MULTIPLAYER_URL = (import.meta.env?.VITE_MULTIPLAYER_URL || '').trim().replace(/\/+$/, '');
 const root = document.querySelector('#online-root');
 if (root) mountOnline(root);
 

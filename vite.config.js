@@ -9,12 +9,27 @@ export default defineConfig({
     ],
   },
   server: {
-    proxy: {
-      "/api/library": "http://127.0.0.1:4173",
-      "/api/online": "http://127.0.0.1:4174",
-      "/auth": "http://127.0.0.1:4174",
-    },
+    host: "0.0.0.0",
+    port: 3000,
+    allowedHosts: true,
   },
+  plugins: [
+    {
+      name: "webfest-api-fallback",
+      configureServer(server) {
+        server.middlewares.use((req, res, next) => {
+          const url = req.url || "";
+          if (url.startsWith("/api/") || url.startsWith("/auth/")) {
+            res.statusCode = 404;
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify({ error: "Not available in standalone mode" }));
+            return;
+          }
+          next();
+        });
+      },
+    },
+  ],
   build: {
     target: "es2022",
     outDir: "dist",
