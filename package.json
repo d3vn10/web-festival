@@ -8,11 +8,18 @@
     "server": "node dev-server.mjs",
     "online": "node online-server.mjs",
     "catalog": "node scripts/build-music-catalog.mjs",
+    "upload:r2": "node scripts/upload-songs-to-r2.mjs",
     "prebuild": "npm run catalog",
     "build": "vite build",
     "preview": "vite preview"
   },
   "devDependencies": {
     "vite": "^6.4.6"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "eslint": "^10.17.0",
+    "firebase": "^13.5.1"
   }
 }

@@ -1,0 +1,136 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'devanferreira@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidUrl(value) {
+      return value is string && value.size() >= 1 && value.size() <= 1024 &&
+        (value.matches('^https?://.*') || value.matches('^/.*'));
+    }
+
+    function isValidOptionalUrl(data, field) {
+      return !(field in data) || data[field] == null || data[field] == '' || isValidUrl(data[field]);
+    }
+
+    function isValidNumberList(data, field) {
+      return !(field in data) || (
+        data[field] is list &&
+        data[field].size() <= 32 &&
+        (data[field].size() == 0 || data[field][0] is number)
+      );
+    }
+
+    function isValidParts(parts) {
+      return parts is map &&
+        parts.keys().size() >= 1 &&
+        parts.keys().size() <= 5 &&
+        parts.keys().hasOnly(['lead', 'bass', 'drums', 'keys', 'vocals']) &&
+        (!('lead' in parts) || (parts['lead'] is list && parts['lead'].size() <= 4 && (parts['lead'].size() == 0 || parts['lead'][0] is string))) &&
+        (!('bass' in parts) || (parts['bass'] is list && parts['bass'].size() <= 4 && (parts['bass'].size() == 0 || parts['bass'][0] is string))) &&
+        (!('drums' in parts) || (parts['drums'] is list && parts['drums'].size() <= 4 && (parts['drums'].size() == 0 || parts['drums'][0] is string))) &&
+        (!('keys' in parts) || (parts['keys'] is list && parts['keys'].size() <= 4 && (parts['keys'].size() == 0 || parts['keys'][0] is string))) &&
+        (!('vocals' in parts) || (parts['vocals'] is list && parts['vocals'].size() <= 4 && (parts['vocals'].size() == 0 || parts['vocals'][0] is string)));
+    }
+
+    function isValidSongFields(data) {
+      return data.keys().hasAll([
+          'songId', 'title', 'artist', 'album', 'genre',
+          'bpm', 'length', 'parts', 'midiUrl', 'visibility',
+          'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'songId', 'title', 'artist', 'album', 'genre', 'year',
+          'bpm', 'length', 'parts', 'midiUrl', 'coverArtUrl', 'audioUrl',
+          'pans', 'vols', 'crowd', 'sourcePackage', 'visibility',
+          'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.songId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.artist is string && data.artist.size() <= 240 &&
+        data.album is string && data.album.size() <= 240 &&
+        data.genre is string && data.genre.size() <= 120 &&
+        (!('year' in data) || data.year == null || (data.year is int && data.year >= 1900 && data.year <= 2100)) &&
+        data.bpm is number && data.bpm > 0 && data.bpm <= 1000 &&
+        data.length is number && data.length >= 0 && data.length <= 7200 &&
+        isValidParts(data.parts) &&
+        isValidUrl(data.midiUrl) &&
+        isValidOptionalUrl(data, 'coverArtUrl') &&
+        isValidOptionalUrl(data, 'audioUrl') &&
+        isValidNumberList(data, 'pans') &&
+        isValidNumberList(data, 'vols') &&
+        isValidNumberList(data, 'crowd') &&
+        (!('sourcePackage' in data) || data.sourcePackage == null || (data.sourcePackage is string && data.sourcePackage.size() <= 240)) &&
+        data.visibility in ['public'] &&
+        isValidId(data.ownerId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSongCreate(data) {
+      return isValidSongFields(data) &&
+        data.ownerId == request.auth.uid &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidSongUpdate(data) {
+      return isValidSongFields(data) &&
+        data.ownerId == existing().ownerId &&
+        data.createdAt == existing().createdAt &&
+        data.updatedAt == request.time;
+    }
+
+    match /songs/{songId} {
+      // Public song catalog reads/queries; only published entries are listable.
+      allow get: if isValidId(songId) && (isAdmin() || (resource != null && existing().visibility == 'public'));
+      allow list: if existing().visibility == 'public';
+
+      // Writes restricted to verified admins with full schema & timestamp checks.
+      allow create: if isAdmin() && isValidId(songId) && isValidSongCreate(incoming());
+      allow update: if isAdmin() && isValidId(songId) && isValidSongUpdate(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'songId', 'title', 'artist', 'album', 'genre', 'year',
+          'bpm', 'length', 'parts', 'midiUrl', 'coverArtUrl', 'audioUrl',
+          'pans', 'vols', 'crowd', 'sourcePackage', 'visibility', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(songId);
+    }
+
+    match /admins/{userId} {
+      // Users may check only their own admin marker; never list or mutate from clients.
+      allow get: if isSignedIn() && isValidId(userId) && userId == request.auth.uid;
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+  }
+}

@@ -8,3 +8,4 @@ shared-music/
 public/shared-music/*.con
 public/shared-music/**/*.con
 !public/shared-music/catalog.json
+boards/

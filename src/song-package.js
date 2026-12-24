@@ -466,7 +466,62 @@ export function refreshMusicLibrary() {
   return libraryRequest("refresh", {}).catch(() => {});
 }
 
+const midiCache = new Map();
+
+export async function fetchMidiChart(midiUrl) {
+  if (!midiUrl) throw new Error("No MIDI chart URL provided.");
+  if (midiCache.has(midiUrl)) return midiCache.get(midiUrl);
+  const response = await fetch(midiUrl);
+  if (!response.ok) throw new Error("Could not download the MIDI chart file.");
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const midi = parseMidi(bytes);
+  const parsed = { charts: chartsFromMidi(midi), length: midi.length, bpm: midi.bpm };
+  midiCache.set(midiUrl, parsed);
+  if (midiCache.size > 16) {
+    const oldest = midiCache.keys().next().value;
+    midiCache.delete(oldest);
+  }
+  return parsed;
+}
+
+export async function fetchAndDecodeAudio(audioUrl, audio, mixMeta = {}) {
+  if (!audioUrl) throw new Error("This song has no audio link yet. Add an audioUrl in Settings or import audio.");
+  const response = await fetch(audioUrl);
+  if (!response.ok) throw new Error("Could not download the song audio file.");
+  const arrayBuffer = await response.arrayBuffer();
+  const decoded = await audio.decodeAudioData(arrayBuffer);
+  return downmix(audio, decoded, mixMeta);
+}
+
 export async function loadLibraryChart(entry, audio) {
+  // Fast path: load extracted MIDI chart + audio directly from database URLs (no .con download).
+  if (entry.midiUrl) {
+    const [loaded, buffer] = await Promise.all([
+      fetchMidiChart(entry.midiUrl),
+      entry.audioUrl
+        ? fetchAndDecodeAudio(entry.audioUrl, audio, {
+            pans: entry.pans || [],
+            vols: entry.vols || [],
+            crowd: entry.crowd || [],
+          })
+        : Promise.resolve(null),
+    ]);
+    const notes = loaded.charts[entry.instrument]?.[entry.difficulty];
+    if (!notes?.length) throw new Error("This chart is unavailable. Choose another instrument or difficulty.");
+    if (!buffer) throw new Error("This song has no audio link configured yet.");
+    return {
+      origin: "song-library",
+      title: entry.title,
+      bpm: loaded.bpm || entry.bpm || 120,
+      instrument: entry.instrument,
+      difficulty: entry.difficulty,
+      notes,
+      buffer,
+      length: Math.max(buffer.duration, loaded.length, notes.at(-1).time + 1),
+    };
+  }
+
+  // Legacy path: download and parse full .con package.
   const remoteUrl = entry.url || remotePackageUrls.get(entry.fileId);
   const packageBytes = remoteUrl
     ? await fetchRemotePackageBytes(remoteUrl, entry.fileId)
@@ -534,14 +589,20 @@ export function oggFromMogg(mogg) {
 }
 
 // Mix the multitrack stems to stereo with the package pans and volumes; crowd stems stay silent.
-export function downmix(audio, multitrack, song) {
+export function downmix(audio, multitrack, song = {}) {
+  const crowd = Array.isArray(song.crowd) ? song.crowd : [];
+  const vols = Array.isArray(song.vols) ? song.vols : [];
+  const pans = Array.isArray(song.pans) ? song.pans : [];
+  if (multitrack.numberOfChannels <= 2 && !crowd.length && !vols.length && !pans.length) {
+    return multitrack;
+  }
   const out = audio.createBuffer(2, multitrack.length, multitrack.sampleRate);
   const left = out.getChannelData(0);
   const right = out.getChannelData(1);
   for (let channel = 0; channel < multitrack.numberOfChannels; channel++) {
-    if (song.crowd.includes(channel)) continue;
-    const gain = 10 ** ((song.vols[channel] ?? 0) / 20);
-    const angle = ((song.pans[channel] ?? 0) + 1) * Math.PI / 4;
+    if (crowd.includes(channel)) continue;
+    const gain = 10 ** ((vols[channel] ?? 0) / 20);
+    const angle = ((pans[channel] ?? 0) + 1) * Math.PI / 4;
     const toLeft = gain * Math.cos(angle), toRight = gain * Math.sin(angle);
     const data = multitrack.getChannelData(channel);
     for (let index = 0; index < data.length; index++) {

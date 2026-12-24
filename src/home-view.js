@@ -2,9 +2,14 @@ import { instruments, difficulties } from "./music.js";
 import {
   readPackage, oggFromMogg, downmix, youtubeId, loadYouTube,
   loadDecodedArtwork, getCachedArtworkUrl, cacheDecodedArtworkBytes,
-  registerRemotePackageUrl, fetchRemotePackageBytes,
+  registerRemotePackageUrl, fetchRemotePackageBytes, fetchAndDecodeAudio,
 } from "./song-package.js";
 import { getEffectiveVolume, subscribeMasterVolume } from "./audio-settings.js";
+import { onAuthStateChanged } from "firebase/auth";
+import { auth, signInWithGoogle, logOut } from "./firebase.js";
+import {
+  listCatalogSongs, checkIsAdmin, importSongsManifest, upsertCatalogSong, deleteCatalogSong,
+} from "./song-catalog.js";
 
 const PLAYLIST_STORAGE_KEY = "webfest.playlists";
 const AUTOSTART_KEY = "webfest.autoStartQueue";
@@ -201,16 +206,27 @@ export function mountHomeView(root, {
 
       let buffer = previewAudioCache.get(track.id);
       if (!buffer) {
-        const packageBytes = track.url
-          ? await fetchRemotePackageBytes(track.url, track.fileId)
-          : new Uint8Array(await libRequest(`package?id=${encodeURIComponent(track.fileId)}`, undefined, true));
+        if (track.audioUrl) {
+          buffer = await fetchAndDecodeAudio(track.audioUrl, ctx, {
+            pans: track.pans || [],
+            vols: track.vols || [],
+            crowd: track.crowd || [],
+          });
+        } else if (track.url || track.fileId) {
+          const packageBytes = track.url
+            ? await fetchRemotePackageBytes(track.url, track.fileId)
+            : new Uint8Array(await libRequest(`package?id=${encodeURIComponent(track.fileId)}`, undefined, true));
+          if (closed || token !== previewToken) return;
+          const pack = readPackage(packageBytes);
+          const song = pack.songs.find(s => s.id === track.songId);
+          if (!song) return;
+          const loaded = pack.load(song);
+          const decoded = await ctx.decodeAudioData(oggFromMogg(loaded.mogg));
+          buffer = downmix(ctx, decoded, song);
+        } else {
+          return;
+        }
         if (closed || token !== previewToken) return;
-        const pack = readPackage(packageBytes);
-        const song = pack.songs.find(s => s.id === track.songId);
-        if (!song) return;
-        const loaded = pack.load(song);
-        const decoded = await ctx.decodeAudioData(oggFromMogg(loaded.mogg));
-        buffer = downmix(ctx, decoded, song);
         previewAudioCache.set(track.id, buffer);
         // Limit cache size so memory stays modest.
         if (previewAudioCache.size > 6) {
@@ -581,6 +597,7 @@ export function mountHomeView(root, {
           </h2>
           <div role="tablist" aria-label="Settings sections" class="flex flex-wrap items-center gap-gutter-xs">
             <button id="settings-tab-controls" type="button" role="tab" aria-selected="true" aria-controls="settings-panel-controls" class="px-gutter-md py-gutter-xs bg-dark-surface-container text-acid-lime border border-acid-lime rounded-sm font-label text-label-md transition-colors duration-state-change ease-state-change">Lane keys</button>
+            <button id="settings-tab-catalog" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-catalog" class="px-gutter-md py-gutter-xs bg-dark-surface-container-lowest text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-md hover:border-electric-cyan transition-colors duration-state-change ease-state-change">Database catalog</button>
             <button id="settings-tab-folders" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-folders" class="px-gutter-md py-gutter-xs bg-dark-surface-container-lowest text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-md hover:border-electric-cyan transition-colors duration-state-change ease-state-change">Music folders</button>
           </div>
         </div>
@@ -596,6 +613,57 @@ export function mountHomeView(root, {
         </div>
         <div id="settings-lane-slots" class="flex flex-wrap gap-gutter-sm"></div>
         <p id="settings-keys-status" role="status" class="font-body text-body-sm text-electric-cyan m-0 empty:hidden"></p>
+      </section>
+
+      <section id="settings-panel-catalog" role="tabpanel" aria-labelledby="settings-tab-catalog" hidden class="flex flex-col gap-gutter-md mb-gutter-xl">
+        <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+          <div class="flex flex-col gap-gutter-xs">
+            <h3 class="font-headline text-headline-md text-dark-on-surface m-0">Database catalog</h3>
+            <p id="catalog-auth-status" class="font-body text-body-sm text-dark-on-surface-variant m-0">Sign in as admin to import or manage songs in Firestore.</p>
+          </div>
+          <div class="flex items-center gap-gutter-xs">
+            <button id="btn-catalog-refresh" type="button" class="px-gutter-md py-gutter-xs bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-md hover:border-electric-cyan">Refresh</button>
+            <button id="btn-catalog-signin" type="button" class="px-gutter-md py-gutter-xs bg-acid-lime text-dark-background rounded-sm font-label text-label-md hover:bg-dark-primary">Sign in with Google</button>
+            <button id="btn-catalog-signout" type="button" hidden class="px-gutter-md py-gutter-xs bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-md hover:border-dark-error hover:text-dark-error">Sign out</button>
+          </div>
+        </div>
+
+        <div id="catalog-admin-controls" hidden class="flex flex-col gap-gutter-md pt-gutter-sm border-t border-border-subtle">
+          <div class="flex flex-col gap-gutter-xs">
+            <label for="catalog-manifest-input" class="font-label text-label-md text-dark-on-surface-variant">Import songs-manifest.json (generated by scripts/upload-songs-to-r2.mjs)</label>
+            <div class="flex flex-wrap items-center gap-gutter-sm">
+              <label for="catalog-manifest-input" class="cursor-pointer px-gutter-md py-gutter-sm bg-dark-surface-container text-acid-lime border border-acid-lime/60 rounded-sm font-label text-label-md hover:bg-dark-surface-container-high">Choose manifest JSON…</label>
+              <input id="catalog-manifest-input" type="file" accept="application/json,.json" class="sr-only">
+              <span id="catalog-import-status" role="status" class="font-body text-body-sm text-electric-cyan"></span>
+            </div>
+          </div>
+
+          <form id="catalog-add-form" class="flex flex-col gap-gutter-sm p-gutter-md bg-dark-surface-container-lowest border border-border-subtle rounded-sm">
+            <span class="font-label text-label-md text-dark-on-surface">Add or update a single song</span>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-xs">
+              <input name="title" type="text" required maxlength="240" placeholder="Title *" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs text-body-sm focus:border-acid-lime focus:ring-0">
+              <input name="artist" type="text" maxlength="240" placeholder="Artist" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs text-body-sm focus:border-acid-lime focus:ring-0">
+              <input name="album" type="text" maxlength="240" placeholder="Album" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs text-body-sm focus:border-acid-lime focus:ring-0">
+              <input name="genre" type="text" maxlength="120" placeholder="Genre" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs text-body-sm focus:border-acid-lime focus:ring-0">
+              <input name="bpm" type="number" step="0.01" min="1" max="1000" value="120" placeholder="BPM" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm focus:border-acid-lime focus:ring-0">
+              <input name="year" type="number" min="1900" max="2100" placeholder="Year" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm focus:border-acid-lime focus:ring-0">
+            </div>
+            <input name="midiUrl" type="url" required maxlength="1024" placeholder="MIDI chart URL (https://.../chart.mid) *" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm focus:border-acid-lime focus:ring-0">
+            <input name="coverArtUrl" type="url" maxlength="1024" placeholder="Cover art URL (https://.../cover.png)" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm focus:border-acid-lime focus:ring-0">
+            <input name="audioUrl" type="url" maxlength="1024" placeholder="Audio URL (https://.../audio.ogg)" class="px-gutter-sm py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm focus:border-acid-lime focus:ring-0">
+            <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+              <span class="font-body text-body-sm text-dark-on-surface-variant">Parts:
+                <label class="ml-2"><input type="checkbox" name="part_lead" checked> Lead</label>
+                <label class="ml-2"><input type="checkbox" name="part_bass" checked> Bass</label>
+                <label class="ml-2"><input type="checkbox" name="part_drums" checked> Drums</label>
+                <label class="ml-2"><input type="checkbox" name="part_keys"> Keys</label>
+              </span>
+              <button type="submit" class="px-gutter-md py-1.5 bg-electric-cyan text-dark-background rounded-xs font-label text-label-md hover:bg-dark-tertiary-container">Save song</button>
+            </div>
+          </form>
+        </div>
+
+        <p id="catalog-status-msg" role="status" class="font-body text-body-sm text-dark-on-surface-variant m-0"></p>
       </section>
 
       <section id="settings-panel-folders" role="tabpanel" aria-labelledby="settings-tab-folders" hidden class="flex flex-col gap-gutter-md mb-gutter-xl">
@@ -722,6 +790,7 @@ export function mountHomeView(root, {
   }
 
   function ensureArtworkLoaded(track) {
+    if (track?.coverArtUrl) return;
     const artId = track?.artId;
     if (!artId || getCachedArtworkUrl(artId) !== undefined) return;
     void loadDecodedArtwork(track).then(url => {
@@ -764,7 +833,7 @@ export function mountHomeView(root, {
       empty.hidden = false;
       el("#empty-state-msg").textContent = tracks.length
         ? "Clear your filters to see all available tracks."
-        : "Add a .con folder in Settings or import a song to get started.";
+        : "No songs in the database yet. Run scripts/upload-songs-to-r2.mjs and import songs-manifest.json under Settings → Database catalog, or click Import song for a local .con file.";
       return;
     }
     empty.hidden = true;
@@ -778,16 +847,18 @@ export function mountHomeView(root, {
       const borderClass = selected
         ? "border-2 border-ember-coral bg-dark-surface-container"
         : "border border-border-subtle bg-dark-surface-container-low hover:bg-dark-surface-container hover:border-dark-outline";
-      const badge = t.source === "server"
-        ? `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-electric-cyan shrink-0">SERVER</span>`
-        : `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-acid-lime shrink-0">.CON</span>`;
+      const badge = t.midiUrl
+        ? `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-electric-cyan shrink-0">DB</span>`
+        : t.source === "server"
+          ? `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-electric-cyan shrink-0">SERVER</span>`
+          : `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-acid-lime shrink-0">.CON</span>`;
       const partBadges = Object.keys(t.parts).map((part, i) => {
         const levels = t.parts[part] || [];
         return `<span class="px-2 py-0.5 bg-dark-surface-container-lowest border border-border-subtle border-b-2 ${LANE_BORDER[i % 5]} rounded-xs font-label text-label-md text-dark-on-surface whitespace-nowrap shrink-0">${esc(PART_NAMES[part] || part)} ${levels.length ? `· ${levels.length}` : ""}</span>`;
       }).join("");
 
-      const currentArt = t.artId ? (getCachedArtworkUrl(t.artId) || "") : "";
-      const artSlotAttr = t.artId ? ` data-art-slot="${esc(t.artId)}" data-art-title="${esc(t.title)}"` : "";
+      const currentArt = t.coverArtUrl || (t.artId ? (getCachedArtworkUrl(t.artId) || "") : "");
+      const artSlotAttr = !t.coverArtUrl && t.artId ? ` data-art-slot="${esc(t.artId)}" data-art-title="${esc(t.title)}"` : "";
       return `
         <div role="button" tabindex="0" data-track-id="${esc(t.id)}"
           class="track-row group relative flex items-stretch justify-between ${borderClass} rounded-md overflow-hidden transition-colors duration-state-change ease-state-change cursor-pointer">
@@ -858,12 +929,12 @@ export function mountHomeView(root, {
       return;
     }
     inspector.hidden = false;
-    const heroArt = t.artId ? (getCachedArtworkUrl(t.artId) || "") : "";
+    const heroArt = t.coverArtUrl || (t.artId ? (getCachedArtworkUrl(t.artId) || "") : "");
     el("#inspector-artwork-media").innerHTML = renderArtwork(heroArt, t.title);
     ensureArtworkLoaded(t);
     const srcBadge = el("#inspector-source-badge");
-    srcBadge.textContent = t.source === "server" ? "SERVER CATALOG" : "LOCAL PC FOLDER";
-    srcBadge.className = t.source === "server"
+    srcBadge.textContent = t.midiUrl ? "DATABASE CATALOG" : t.source === "server" ? "SERVER CATALOG" : "LOCAL PC FOLDER";
+    srcBadge.className = t.source === "server" || t.midiUrl
       ? "font-label text-label-lg uppercase text-electric-cyan"
       : "font-label text-label-lg uppercase text-acid-lime";
     el("#inspector-duration").textContent = t.duration;
@@ -917,10 +988,18 @@ export function mountHomeView(root, {
   function makeEntry(track, part, level) {
     return {
       key: track.key,
+      docId: track.docId || undefined,
       title: track.title,
+      bpm: track.bpm || 120,
       fileId: track.fileId,
       songId: track.songId,
       url: track.url || undefined,
+      midiUrl: track.midiUrl || undefined,
+      coverArtUrl: track.coverArtUrl || undefined,
+      audioUrl: track.audioUrl || undefined,
+      pans: track.pans || undefined,
+      vols: track.vols || undefined,
+      crowd: track.crowd || undefined,
       instrument: part,
       difficulty: level,
       seconds: track.seconds,
@@ -1392,28 +1471,32 @@ export function mountHomeView(root, {
     });
   });
 
-  // ----- Settings Modal (Lane Keys + Music Folders) -----
+  // ----- Settings Modal (Lane Keys + Database Catalog + Music Folders) -----
   const settingsModal = el("#settings-modal");
   const tabControls = el("#settings-tab-controls");
+  const tabCatalog = el("#settings-tab-catalog");
   const tabFolders = el("#settings-tab-folders");
   const panelControls = el("#settings-panel-controls");
+  const panelCatalog = el("#settings-panel-catalog");
   const panelFolders = el("#settings-panel-folders");
   const resetBtn = el("#settings-reset-btn");
   let pendingSlot = -1;
 
   function setSettingsTab(name) {
-    const isCtrl = name === "controls";
-    tabControls.setAttribute("aria-selected", String(isCtrl));
-    tabFolders.setAttribute("aria-selected", String(!isCtrl));
-    tabControls.className = isCtrl
-      ? "px-gutter-md py-gutter-xs bg-dark-surface-container text-acid-lime border border-acid-lime rounded-sm font-label text-label-md"
-      : "px-gutter-md py-gutter-xs bg-dark-surface-container-lowest text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-md hover:border-electric-cyan";
-    tabFolders.className = !isCtrl
-      ? "px-gutter-md py-gutter-xs bg-dark-surface-container text-acid-lime border border-acid-lime rounded-sm font-label text-label-md"
-      : "px-gutter-md py-gutter-xs bg-dark-surface-container-lowest text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-md hover:border-electric-cyan";
-    panelControls.hidden = !isCtrl;
-    panelFolders.hidden = isCtrl;
-    resetBtn.hidden = !isCtrl;
+    const activeCls = "px-gutter-md py-gutter-xs bg-dark-surface-container text-acid-lime border border-acid-lime rounded-sm font-label text-label-md";
+    const idleCls = "px-gutter-md py-gutter-xs bg-dark-surface-container-lowest text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-md hover:border-electric-cyan";
+    const tabs = [
+      ["controls", tabControls, panelControls],
+      ["catalog", tabCatalog, panelCatalog],
+      ["folders", tabFolders, panelFolders],
+    ];
+    for (const [key, tab, panel] of tabs) {
+      const on = key === name;
+      tab.setAttribute("aria-selected", String(on));
+      tab.className = on ? activeCls : idleCls;
+      panel.hidden = !on;
+    }
+    resetBtn.hidden = name !== "controls";
   }
 
   function renderLaneSlots() {
@@ -1477,6 +1560,7 @@ export function mountHomeView(root, {
   el("#settings-done-btn").addEventListener("click", () => settingsModal.close());
   settingsModal.addEventListener("click", e => { if (e.target === settingsModal) settingsModal.close(); });
   tabControls.addEventListener("click", () => setSettingsTab("controls"));
+  tabCatalog.addEventListener("click", () => setSettingsTab("catalog"));
   tabFolders.addEventListener("click", () => setSettingsTab("folders"));
   resetBtn.addEventListener("click", () => {
     pendingSlot = -1;
@@ -1643,19 +1727,226 @@ export function mountHomeView(root, {
     }
   }
 
+  // ----- Firestore Database Catalog -----
+  let currentUser = null;
+  let isAdminUser = false;
+
+  function mapFirestoreSong(docData) {
+    const seconds = Math.round(Number(docData.length) || 0);
+    return {
+      id: `db:${docData.id}`,
+      key: `db:${docData.id}`,
+      docId: docData.id,
+      fileId: "",
+      songId: docData.songId || docData.id,
+      title: docData.title || docData.songId || docData.id,
+      artist: docData.artist || "Unknown artist",
+      album: docData.album || "Unknown album",
+      year: docData.year ? String(docData.year) : "",
+      genre: docData.genre || "Unknown",
+      bpm: Number(docData.bpm) || 120,
+      seconds,
+      duration: fmtTime(seconds),
+      source: "server",
+      packageName: docData.sourcePackage || "",
+      parts: docData.parts || {},
+      midiUrl: docData.midiUrl || "",
+      coverArtUrl: docData.coverArtUrl || "",
+      audioUrl: docData.audioUrl || "",
+      pans: Array.isArray(docData.pans) ? docData.pans : [],
+      vols: Array.isArray(docData.vols) ? docData.vols : [],
+      crowd: Array.isArray(docData.crowd) ? docData.crowd : [],
+      artId: "",
+      artUrl: docData.coverArtUrl || "",
+    };
+  }
+
+  function updateCatalogAuthUI() {
+    const authStatus = el("#catalog-auth-status");
+    const signInBtn = el("#btn-catalog-signin");
+    const signOutBtn = el("#btn-catalog-signout");
+    const adminControls = el("#catalog-admin-controls");
+    if (!currentUser) {
+      authStatus.textContent = "Sign in as admin to import or manage songs in Firestore.";
+      signInBtn.hidden = false;
+      signOutBtn.hidden = true;
+      adminControls.hidden = true;
+    } else if (isAdminUser) {
+      authStatus.textContent = `Signed in as ${currentUser.email} (Admin).`;
+      signInBtn.hidden = true;
+      signOutBtn.hidden = false;
+      adminControls.hidden = false;
+    } else {
+      authStatus.textContent = `Signed in as ${currentUser.email} (read-only access).`;
+      signInBtn.hidden = true;
+      signOutBtn.hidden = false;
+      adminControls.hidden = true;
+    }
+  }
+
+  const unsubAuth = onAuthStateChanged(auth, async user => {
+    currentUser = user || null;
+    isAdminUser = user ? await checkIsAdmin(user) : false;
+    if (!closed) updateCatalogAuthUI();
+  });
+
+  el("#btn-catalog-signin").addEventListener("click", async () => {
+    const msg = el("#catalog-status-msg");
+    msg.textContent = "";
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      msg.textContent = err.message || "Google sign-in failed.";
+    }
+  });
+  el("#btn-catalog-signout").addEventListener("click", async () => {
+    try { await logOut(); } catch { /* ignore */ }
+  });
+  el("#btn-catalog-refresh").addEventListener("click", () => {
+    void loadFirestoreCatalog();
+  });
+
+  el("#catalog-manifest-input").addEventListener("change", async e => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !currentUser) return;
+    const status = el("#catalog-import-status");
+    status.textContent = "Reading manifest…";
+    try {
+      const parsed = JSON.parse(await file.text());
+      const entries = Array.isArray(parsed) ? parsed : parsed?.songs;
+      const result = await importSongsManifest(entries, currentUser, ({ done, total, failed }) => {
+        if (!closed) status.textContent = `Importing ${done}/${total}${failed ? ` (${failed} failed)` : ""}…`;
+      });
+      if (!closed) {
+        status.textContent = `Imported ${result.succeeded}/${result.total} song${result.total === 1 ? "" : "s"}.${result.failed ? ` Failed: ${result.failed}` : ""}`;
+        if (result.errors.length) {
+          el("#catalog-status-msg").textContent = result.errors.slice(0, 3).join(" | ");
+        }
+        await loadFirestoreCatalog();
+      }
+    } catch (err) {
+      if (!closed) status.textContent = err.message || "Manifest import failed.";
+    }
+  });
+
+  el("#catalog-add-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    if (!currentUser) return;
+    const form = e.currentTarget;
+    const msg = el("#catalog-status-msg");
+    const fd = new FormData(form);
+    const parts = {};
+    for (const part of ["lead", "bass", "drums", "keys"]) {
+      if (fd.get(`part_${part}`)) parts[part] = ["easy", "normal", "hard", "expert"];
+    }
+    msg.textContent = "Saving song…";
+    try {
+      await upsertCatalogSong({
+        title: fd.get("title"),
+        artist: fd.get("artist"),
+        album: fd.get("album"),
+        genre: fd.get("genre"),
+        year: fd.get("year") || null,
+        bpm: Number(fd.get("bpm")) || 120,
+        length: 0,
+        midiUrl: fd.get("midiUrl"),
+        coverArtUrl: fd.get("coverArtUrl"),
+        audioUrl: fd.get("audioUrl"),
+        parts,
+      }, currentUser);
+      form.reset();
+      msg.textContent = "Song saved to database.";
+      await loadFirestoreCatalog();
+    } catch (err) {
+      msg.textContent = err.message || "Could not save song.";
+    }
+  });
+
+  // Expose admin delete shortcut cleanly inside inspector status if needed
+  async function loadFirestoreCatalog() {
+    if (closed) return false;
+    const scanPill = el("#library-scan-pill");
+    if (scanPill) scanPill.textContent = "Loading catalog…";
+    try {
+      const dbSongs = await listCatalogSongs(1000);
+      if (closed) return true;
+      tracks = dbSongs.map(mapFirestoreSong);
+      populateFilters();
+      renderSourceCounts();
+      renderTrackList();
+      renderInspector();
+      if (scanPill) scanPill.textContent = "";
+      const msg = el("#catalog-status-msg");
+      if (msg && !msg.textContent) {
+        msg.textContent = `${tracks.length} song${tracks.length === 1 ? "" : "s"} loaded from Firestore.`;
+      }
+      return true;
+    } catch (err) {
+      console.warn("Firestore catalog unavailable:", err?.message || err);
+      if (scanPill) scanPill.textContent = "";
+      return false;
+    }
+  }
+
+  async function initCatalog() {
+    const ok = await loadFirestoreCatalog();
+    if (closed) return;
+    if (!ok) {
+      void pollLibrary();
+    }
+  }
+
+  // Keep deleteCatalogSong imported & usable from inspector delete if admin is signed in.
+  const inspectorStatus = el("#inspector-status");
+  if (inspectorStatus) {
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.id = "inspector-delete-db-btn";
+    delBtn.hidden = true;
+    delBtn.className = "self-start px-gutter-md py-1 bg-dark-surface-container text-dark-error border border-dark-error/40 rounded-xs font-label text-label-sm hover:bg-dark-error-container";
+    delBtn.textContent = "Delete from database";
+    delBtn.addEventListener("click", async () => {
+      const t = getSelectedTrack();
+      if (!t?.docId || !isAdminUser) return;
+      try {
+        await deleteCatalogSong(t.docId);
+        await loadFirestoreCatalog();
+      } catch (err) {
+        inspectorStatus.textContent = err.message || "Delete failed.";
+      }
+    });
+    inspectorStatus.after(delBtn);
+  }
+
+  const origRenderInspector = renderInspector;
+  function syncAdminDeleteVisibility() {
+    const delBtn = el("#inspector-delete-db-btn");
+    const t = getSelectedTrack();
+    if (delBtn) delBtn.hidden = !(isAdminUser && t?.docId);
+  }
+  const patchedAuthCheck = onAuthStateChanged(auth, () => {
+    queueMicrotask(syncAdminDeleteVisibility);
+  });
+  root.addEventListener("click", () => queueMicrotask(syncAdminDeleteVisibility));
+  void origRenderInspector;
+
   renderSourceCounts();
   renderQueue();
   renderPlaylists();
-  void pollLibrary();
+  void initCatalog();
 
   if (initialModal === "import") openImport();
   if (initialModal === "settings") openSettings("controls");
+  if (initialModal === "catalog") openSettings("catalog");
 
   return () => {
     closed = true;
     clearTimeout(refreshTimer);
     stopPreviewImmediate();
     unsubVolume();
+    unsubAuth();
+    patchedAuthCheck();
     document.removeEventListener("click", docClickHandler);
     document.removeEventListener("keydown", rebindKeyHandler, true);
   };

@@ -1,0 +1,148 @@
+{
+  "entities": {
+    "Song": {
+      "title": "Song",
+      "description": "Metadata and media asset URLs for a playable WebFest song extracted from a .con package.",
+      "type": "object",
+      "properties": {
+        "songId": {
+          "type": "string",
+          "description": "Original identifier from songs.dta.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Song display title.",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "artist": {
+          "type": "string",
+          "description": "Primary artist name.",
+          "maxLength": 240
+        },
+        "album": {
+          "type": "string",
+          "description": "Album title.",
+          "maxLength": 240
+        },
+        "genre": {
+          "type": "string",
+          "description": "Song genre.",
+          "maxLength": 120
+        },
+        "year": {
+          "type": "integer",
+          "description": "Release year (1900-2100) or null if unknown."
+        },
+        "bpm": {
+          "type": "number",
+          "description": "Initial chart tempo in beats per minute."
+        },
+        "length": {
+          "type": "number",
+          "description": "Song duration in seconds."
+        },
+        "parts": {
+          "type": "object",
+          "description": "Map of instrument name (lead, bass, drums, keys) to array of available difficulty keys."
+        },
+        "midiUrl": {
+          "type": "string",
+          "description": "HTTPS or relative URL to the .mid chart file.",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(https?://|/)"
+        },
+        "coverArtUrl": {
+          "type": "string",
+          "description": "Optional HTTPS or relative URL to cover art image (.png, .jpg, .webp).",
+          "maxLength": 1024
+        },
+        "audioUrl": {
+          "type": "string",
+          "description": "Optional HTTPS or relative URL to the song audio file (.ogg, .mp3, etc.).",
+          "maxLength": 1024
+        },
+        "pans": {
+          "type": "array",
+          "description": "Optional stereo pan values per multitrack channel (max 32)."
+        },
+        "vols": {
+          "type": "array",
+          "description": "Optional volume dB offsets per multitrack channel (max 32)."
+        },
+        "crowd": {
+          "type": "array",
+          "description": "Optional crowd channel indices to mute during downmix (max 32)."
+        },
+        "sourcePackage": {
+          "type": "string",
+          "description": "Original .con filename for reference.",
+          "maxLength": 240
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Catalog visibility state.",
+          "enum": ["public"]
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the admin who published the song document.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the document was last updated."
+        }
+      },
+      "required": [
+        "songId",
+        "title",
+        "artist",
+        "album",
+        "genre",
+        "bpm",
+        "length",
+        "parts",
+        "midiUrl",
+        "visibility",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Admin": {
+      "title": "Admin",
+      "description": "Trusted administrator marker document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether admin privileges are active."
+        }
+      },
+      "required": ["enabled"]
+    }
+  },
+  "firestore": {
+    "/songs/{songId}": {
+      "schema": { "$ref": "#/entities/Song" },
+      "description": "Public song catalog storing metadata and URLs to cover art, MIDI chart, and audio assets."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/Admin" },
+      "description": "Trusted admin allowlist documents; read-only to self, managed out-of-band."
+    }
+  }
+}
