@@ -8,10 +8,10 @@ import { getEffectiveVolume, subscribeMasterVolume } from "./audio-settings.js";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth, signInWithGoogle, logOut } from "./firebase.js";
 import {
-  listCatalogSongs, checkIsAdmin, importSongsManifest, upsertCatalogSong, deleteCatalogSong,
+  streamCatalogSongs, checkIsAdmin, importSongsManifest, upsertCatalogSong, deleteCatalogSong, updateSongDifficulties,
 } from "./song-catalog.js";
 import {
-  fetchLeaderboard, getAccountState, renderAvatarHtml, subscribeAccount,
+  fetchLeaderboard, getAccountState, getActiveRoomState, renderAvatarHtml, subscribeAccount, subscribeActiveRoom, suggestRoomSong,
 } from "./account-service.js";
 
 const PLAYLIST_STORAGE_KEY = "webfest.playlists";
@@ -98,6 +98,25 @@ function renderArtwork(artUrl, title, cls = "w-full h-full object-cover") {
   return placeholderArtSvg(title);
 }
 
+const RATING_PARTS = ["lead", "bass", "drums"];
+
+function getTrackPartRating(track, part) {
+  if (!track || part === "keys") return null;
+  const raw = track.difficulties?.[part];
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 5 ? n : null;
+}
+
+function formatPartRating(track, part) {
+  const n = getTrackPartRating(track, part);
+  return n ? `${n}/5` : "N/A";
+}
+
+function trackNeedsRating(track) {
+  if (!track?.parts) return false;
+  return RATING_PARTS.some(part => Boolean(track.parts[part]) && getTrackPartRating(track, part) === null);
+}
+
 // Persistent session state so returning from Gameplay/Editor preserves selection & queue.
 const homeState = {
   source: "all",
@@ -107,6 +126,7 @@ const homeState = {
   year: "all",
   genre: "all",
   instrument: "all",
+  rating: "all",
   selectedId: "",
   selectedPart: "lead",
   selectedDifficulty: "normal",
@@ -115,6 +135,54 @@ const homeState = {
 };
 
 const previewAudioCache = new Map(); // key -> AudioBuffer
+const CATALOG_PAGE_SIZE = 40;
+const CATALOG_CACHE_DB = "webfest-catalog-cache";
+const CATALOG_CACHE_STORE = "catalog";
+const CATALOG_CACHE_KEY = "songs-v1";
+
+function openCatalogCacheDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") return reject(new Error("IndexedDB unavailable"));
+    const req = indexedDB.open(CATALOG_CACHE_DB, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(CATALOG_CACHE_STORE)) {
+        db.createObjectStore(CATALOG_CACHE_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Could not open cache"));
+  });
+}
+
+async function readCatalogCache() {
+  try {
+    const cacheDb = await openCatalogCacheDb();
+    return await new Promise(resolve => {
+      const tx = cacheDb.transaction(CATALOG_CACHE_STORE, "readonly");
+      const req = tx.objectStore(CATALOG_CACHE_STORE).get(CATALOG_CACHE_KEY);
+      req.onsuccess = () => resolve(Array.isArray(req.result?.tracks) ? req.result.tracks : null);
+      req.onerror = () => resolve(null);
+      tx.oncomplete = () => cacheDb.close();
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function writeCatalogCache(items) {
+  try {
+    const cacheDb = await openCatalogCacheDb();
+    await new Promise(resolve => {
+      const tx = cacheDb.transaction(CATALOG_CACHE_STORE, "readwrite");
+      tx.objectStore(CATALOG_CACHE_STORE).put({ savedAt: Date.now(), tracks: items }, CATALOG_CACHE_KEY);
+      tx.oncomplete = () => { cacheDb.close(); resolve(); };
+      tx.onerror = () => { cacheDb.close(); resolve(); };
+    });
+  } catch {
+    // Ignore storage failures in private browsing.
+  }
+}
 
 export function mountHomeView(root, {
   audio,
@@ -134,6 +202,13 @@ export function mountHomeView(root, {
   let refreshTimer;
   let libraryIndex = { revision: -1, folders: [], files: [], canManageLocal: false };
   let tracks = [];
+  let isCatalogLoading = true;
+  let isCatalogStreaming = false;
+  let streamedLoadedCount = 0;
+  let renderedLimit = CATALOG_PAGE_SIZE;
+  let renderedTrackItems = [];
+  let catalogAbort = null;
+  let sentinelObserver = null;
   let playlists = loadPlaylists();
   if (!homeState.activePlaylistId && playlists.length) homeState.activePlaylistId = playlists[0].id;
 
@@ -156,10 +231,10 @@ export function mountHomeView(root, {
       const isPlaying = isSelected && previewState === "playing";
       if (icon) {
         if (isLoading) {
-          icon.className = "wf-spinner";
+          icon.className = "wf-spinner wf-spinner-sm";
           icon.textContent = "";
         } else {
-          icon.className = "material-symbols-outlined text-display-md";
+          icon.className = "material-symbols-outlined text-title-lg";
           icon.textContent = isPlaying ? "stop" : "play_arrow";
         }
       }
@@ -419,189 +494,226 @@ export function mountHomeView(root, {
             </button>
           </div>
         </div>
+        <div class="mt-gutter-md pt-gutter-md border-t border-border-subtle/60 flex flex-wrap items-center justify-between gap-gutter-sm">
+          <div class="flex flex-wrap items-center gap-gutter-sm">
+            <label class="flex items-center gap-gutter-xs">
+              <span class="font-label text-label-md text-dark-on-surface-variant whitespace-nowrap">Rating</span>
+              <select id="filter-rating" class="px-gutter-md py-1.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-body text-body-md focus:border-acid-lime focus:ring-0 focus:outline-none">
+                <option value="all">All ratings</option>
+                <option value="unrated">Needs rating (N/A)</option>
+                <option value="rated">Rated (1–5)</option>
+                <option value="1">1 / 5</option>
+                <option value="2">2 / 5</option>
+                <option value="3">3 / 5</option>
+                <option value="4">4 / 5</option>
+                <option value="5">5 / 5</option>
+              </select>
+            </label>
+            <button id="filter-unrated-btn" type="button" class="px-gutter-md py-1.5 bg-dark-surface-container text-electric-cyan border border-electric-cyan/40 rounded-sm font-label text-label-md hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
+              Needs rating (<span id="unrated-count" class="tabular-nums">0</span>)
+            </button>
+          </div>
+          <span class="font-body text-body-sm text-dark-on-surface-variant">Ratings scale: 1–5 (Keys = N/A)</span>
+        </div>
       </section>
 
-      <!-- 2-Column Layout: Track List | Hero Inspector + Queue + Playlists -->
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-gutter-xl items-start">
+      <!-- 2-Column Layout: Track List | Sticky Compact Sidebar (Song Details + Side-by-Side Queue & Playlists) -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start">
         <!-- Left: Track List -->
-        <section aria-label="Available tracks" class="lg:col-span-6 flex flex-col gap-gutter-md">
+        <section aria-label="Available tracks" class="lg:col-span-7 flex flex-col gap-gutter-md min-w-0">
           <div class="flex items-center justify-between gap-gutter-sm">
             <span class="font-title text-title-md text-dark-on-surface-variant">
               <strong id="visible-count" class="text-dark-on-surface tabular-nums">0</strong> tracks available
             </span>
-            <span id="library-scan-pill" role="status" class="font-label text-label-sm text-electric-cyan"></span>
+            <span id="library-scan-pill" role="status" class="font-label text-label-sm text-electric-cyan inline-flex items-center gap-1.5"></span>
+          </div>
+
+          <div id="catalog-loading-state" class="p-section bg-dark-surface-container-low border border-electric-cyan/30 rounded-md text-center flex flex-col items-center justify-center gap-gutter-md">
+            <span class="wf-spinner" aria-hidden="true"></span>
+            <p class="font-headline text-headline-md text-dark-on-surface m-0">Loading song catalog…</p>
+            <p id="catalog-loading-sub" class="font-body text-title-md text-dark-on-surface-variant m-0">Fetching tracks from the database.</p>
           </div>
 
           <div id="track-list" class="flex flex-col gap-gutter-md"></div>
 
-          <div id="empty-state" class="p-section bg-dark-surface-container-low border border-border-subtle rounded-md text-center flex flex-col items-center gap-gutter-md">
+          <div id="track-list-sentinel" hidden class="py-gutter-md flex flex-wrap items-center justify-center gap-gutter-sm text-dark-on-surface-variant font-label text-label-md"></div>
+
+          <div id="empty-state" hidden class="p-section bg-dark-surface-container-low border border-border-subtle rounded-md text-center flex flex-col items-center gap-gutter-md">
             <span class="material-symbols-outlined text-display-md text-dark-on-surface-variant" aria-hidden="true">music_off</span>
             <p class="font-headline text-headline-md text-dark-on-surface m-0">No tracks found</p>
             <p id="empty-state-msg" class="font-body text-title-md text-dark-on-surface-variant m-0">Add a .con folder in Settings or import a song to get started.</p>
           </div>
         </section>
 
-        <!-- Right: Hero Inspector + Queue + Playlists -->
-        <aside class="lg:col-span-6 flex flex-col gap-gutter-xl">
+        <!-- Right: Skinnier Sticky Panels (All 3 Always Visible) -->
+        <aside class="lg:col-span-5 lg:sticky lg:top-3 flex flex-col gap-gutter-md min-w-0">
           <!-- Hero Selected Track Card -->
-          <article id="track-inspector" hidden class="bg-dark-surface-container-low border border-electric-cyan/40 rounded-md flex flex-col cyber-panel">
-            <div id="inspector-artwork" class="aspect-square w-full bg-dark-surface-container-lowest border-b border-electric-cyan/30 relative overflow-hidden rounded-t-md">
-              <div id="inspector-artwork-media" class="w-full h-full"></div>
-              <div class="absolute top-4 left-4 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs bg-dark-surface-container-lowest/90 border border-electric-cyan/30 rounded-sm">
-                <span id="inspector-source-badge" class="font-label text-label-lg uppercase text-electric-cyan">SERVER</span>
-              </div>
-              <div class="absolute top-4 right-4 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs bg-dark-surface-container-lowest/90 border border-border-subtle rounded-sm">
-                <span id="inspector-duration" class="font-mono text-title-md tabular-nums text-dark-on-surface">0:00</span>
+          <article id="track-inspector" hidden class="bg-dark-surface-container-low border border-electric-cyan/40 rounded-md p-gutter-md flex flex-col gap-gutter-sm relative cyber-panel">
+            <!-- Add to Playlist (+) button + popover -->
+            <div class="absolute top-3 right-3 z-20">
+              <button id="inspector-add-playlist-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Add to playlist" title="Add to playlist" class="w-8 h-8 inline-flex items-center justify-center bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm hover:border-acid-lime hover:text-acid-lime transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-title-lg" aria-hidden="true">add</span>
+              </button>
+              <div id="playlist-popover" role="menu" aria-label="Add song to playlist" hidden class="absolute right-0 top-full mt-2 w-60 bg-dark-surface-container-lowest border border-electric-cyan/50 rounded-md p-gutter-sm flex flex-col gap-gutter-xs cyber-panel z-30">
+                <span class="font-label text-label-sm uppercase tracking-wider text-dark-on-surface-variant">Add to playlist</span>
+                <div id="playlist-popover-list" class="flex flex-col gap-1 max-h-36 overflow-y-auto"></div>
+                <form id="playlist-popover-create" class="flex items-center gap-1 pt-2 border-t border-border-subtle">
+                  <input type="text" id="playlist-popover-name" maxlength="80" placeholder="New playlist…" class="flex-1 min-w-0 px-2 py-1 bg-dark-surface-container text-dark-on-surface placeholder-dark-outline border border-border-subtle rounded-xs text-body-sm focus:border-acid-lime focus:ring-0">
+                  <button type="submit" class="px-2 py-1 bg-acid-lime text-dark-background rounded-xs font-label text-label-sm shrink-0">Add</button>
+                </form>
               </div>
             </div>
 
-            <div class="p-gutter-xl flex flex-col gap-gutter-lg relative">
-              <!-- Add to Playlist (+) button + popover in top-right of details panel -->
-              <div class="absolute top-5 right-5 z-20">
-                <button id="inspector-add-playlist-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Add to playlist" title="Add to playlist" class="w-10 h-10 inline-flex items-center justify-center bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm hover:border-acid-lime hover:text-acid-lime transition-colors duration-state-change ease-state-change">
-                  <span class="material-symbols-outlined text-headline-md" aria-hidden="true">add</span>
-                </button>
-                <div id="playlist-popover" role="menu" aria-label="Add song to playlist" hidden class="absolute right-0 top-full mt-2 w-64 bg-dark-surface-container-lowest border border-electric-cyan/50 rounded-md p-gutter-md flex flex-col gap-gutter-sm cyber-panel z-30">
-                  <span class="font-label text-label-sm uppercase tracking-wider text-dark-on-surface-variant">Add to playlist</span>
-                  <div id="playlist-popover-list" class="flex flex-col gap-1 max-h-40 overflow-y-auto"></div>
-                  <form id="playlist-popover-create" class="flex items-center gap-1 pt-2 border-t border-border-subtle">
-                    <input type="text" id="playlist-popover-name" maxlength="80" placeholder="New playlist…" class="flex-1 min-w-0 px-2 py-1.5 bg-dark-surface-container text-dark-on-surface placeholder-dark-outline border border-border-subtle rounded-xs text-body-sm focus:border-acid-lime focus:ring-0">
-                    <button type="submit" class="px-2.5 py-1.5 bg-acid-lime text-dark-background rounded-xs font-label text-label-sm shrink-0">Add</button>
-                  </form>
-                </div>
+            <!-- Compact Header: Square Cover + Metadata -->
+            <div class="flex items-center gap-gutter-md min-w-0">
+              <div id="inspector-artwork" class="w-24 h-24 sm:w-28 sm:h-28 shrink-0 bg-dark-surface-container-lowest border border-electric-cyan/30 relative overflow-hidden rounded-sm">
+                <div id="inspector-artwork-media" class="w-full h-full"></div>
               </div>
-
-              <header class="flex flex-col gap-gutter-xs pr-12">
-                <span id="inspector-eyebrow" class="font-label text-title-md uppercase text-ember-coral"></span>
-                <h2 id="inspector-title" class="font-display text-display-md-mobile md:text-display-md text-dark-on-surface cyber-text-glow m-0"></h2>
-                <p id="inspector-subtitle" class="font-body text-title-lg text-dark-on-surface-variant m-0"></p>
+              <header class="flex-1 min-w-0 flex flex-col gap-1 pr-9">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span id="inspector-source-badge" class="px-1.5 py-0.5 bg-dark-surface-container-lowest border border-electric-cyan/30 rounded-xs font-label text-label-sm uppercase text-electric-cyan">SERVER</span>
+                  <span id="inspector-duration" class="px-1.5 py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-mono text-label-sm tabular-nums text-dark-on-surface">0:00</span>
+                </div>
+                <span id="inspector-eyebrow" class="font-label text-label-sm uppercase text-ember-coral truncate"></span>
+                <h2 id="inspector-title" class="font-display text-headline-md text-dark-on-surface cyber-text-glow truncate m-0"></h2>
+                <p id="inspector-subtitle" class="font-body text-body-md text-dark-on-surface-variant truncate m-0"></p>
               </header>
-
-              <!-- Supported Instruments Block -->
-              <div class="flex flex-col gap-gutter-sm p-gutter-lg bg-dark-surface-container border border-border-subtle rounded-sm">
-                <span class="font-label text-label-md uppercase text-dark-on-surface-variant">Supported instruments</span>
-                <div id="inspector-instruments" class="flex flex-wrap gap-gutter-sm"></div>
-              </div>
-
-              <!-- Instrument & Difficulty Dropdown Buttons -->
-              <div class="grid grid-cols-2 gap-gutter-md">
-                <div class="relative">
-                  <button id="inspector-instrument-btn" type="button" aria-haspopup="menu" aria-expanded="false" class="w-full h-20 inline-flex items-center justify-between gap-gutter-sm px-gutter-lg bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm font-label text-headline-md hover:border-acid-lime hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
-                    <span class="inline-flex items-center gap-gutter-sm min-w-0">
-                      <span id="inspector-instrument-icon" class="material-symbols-outlined text-headline-lg shrink-0" aria-hidden="true">music_note</span>
-                      <span id="inspector-instrument-label" class="truncate">Lead</span>
-                    </span>
-                    <span class="material-symbols-outlined text-headline-md text-dark-on-surface-variant shrink-0" aria-hidden="true">expand_more</span>
-                  </button>
-                  <div id="instrument-dropdown-menu" role="menu" hidden class="absolute left-0 top-full mt-2 z-30 w-full min-w-[14rem] bg-dark-surface-container-lowest border-2 border-acid-lime rounded-md p-gutter-xs flex flex-col gap-gutter-xs"></div>
-                </div>
-                <div class="relative">
-                  <button id="inspector-difficulty-btn" type="button" aria-haspopup="menu" aria-expanded="false" class="w-full h-20 inline-flex items-center justify-between gap-gutter-sm px-gutter-lg bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm font-label text-headline-md hover:border-acid-lime hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
-                    <span class="inline-flex items-center gap-gutter-sm min-w-0">
-                      <span class="material-symbols-outlined text-headline-lg shrink-0" aria-hidden="true">signal_cellular_alt</span>
-                      <span id="inspector-difficulty-label" class="truncate">Normal</span>
-                    </span>
-                    <span class="material-symbols-outlined text-headline-md text-dark-on-surface-variant shrink-0" aria-hidden="true">expand_more</span>
-                  </button>
-                  <div id="difficulty-dropdown-menu" role="menu" hidden class="absolute left-0 top-full mt-2 z-30 w-full min-w-[15rem] bg-dark-surface-container-lowest border-2 border-acid-lime rounded-md p-gutter-xs flex flex-col gap-gutter-xs"></div>
-                </div>
-              </div>
-
-              <!-- Action Row -->
-              <footer class="flex flex-wrap items-stretch gap-gutter-md">
-                <button id="inspector-preview-btn" type="button" aria-label="Preview song" title="Preview song snippet" class="w-16 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
-                  <span id="inspector-preview-icon" class="material-symbols-outlined text-display-md" aria-hidden="true">play_arrow</span>
-                </button>
-                <button id="inspector-highscores-btn" type="button" aria-label="View highscores" title="Highscores (Top 100)" class="w-16 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-acid-lime border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-acid-lime transition-colors duration-state-change ease-state-change">
-                  <span class="material-symbols-outlined text-headline-lg" aria-hidden="true">emoji_events</span>
-                </button>
-                <button id="inspector-edit-btn" type="button" aria-label="Open chart editor" title="Chart editor" class="w-16 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
-                  <span class="material-symbols-outlined text-headline-lg" aria-hidden="true">edit</span>
-                </button>
-                <button id="inspector-queue-btn" type="button" aria-label="Add to queue" title="Add to queue" class="w-16 h-20 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:border-acid-lime hover:text-acid-lime transition-colors duration-state-change ease-state-change">
-                  <span class="material-symbols-outlined text-headline-lg" aria-hidden="true">playlist_add</span>
-                </button>
-                <button id="inspector-play-btn" type="button" class="flex-1 min-w-[10rem] h-20 inline-flex items-center justify-center gap-gutter-sm px-gutter-xl bg-acid-lime text-dark-background rounded-sm cyber-glow-lime font-label text-headline-md hover:bg-dark-primary transition-colors duration-state-change ease-state-change">
-                  <span>Play song →</span>
-                </button>
-              </footer>
-              <p id="inspector-status" role="status" class="font-body text-body-sm text-electric-cyan m-0 empty:hidden"></p>
             </div>
+
+            <!-- Supported Instruments & Admin Difficulty Block -->
+            <div class="flex flex-col gap-1.5 p-gutter-sm px-gutter-md bg-dark-surface-container border border-border-subtle rounded-sm">
+              <span class="font-label text-label-sm uppercase text-dark-on-surface-variant">Supported instruments &amp; difficulty</span>
+              <div id="inspector-instruments" class="flex flex-wrap gap-1.5"></div>
+              <div id="inspector-admin-ratings" hidden class="flex flex-col gap-1.5 mt-1 pt-1.5 border-t border-border-subtle"></div>
+            </div>
+
+            <!-- Instrument & Difficulty Dropdown Buttons -->
+            <div class="grid grid-cols-2 gap-gutter-sm">
+              <div class="relative">
+                <button id="inspector-instrument-btn" type="button" aria-haspopup="menu" aria-expanded="false" class="w-full h-11 inline-flex items-center justify-between gap-gutter-xs px-gutter-md bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm font-label text-title-md hover:border-acid-lime hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+                  <span class="inline-flex items-center gap-gutter-xs min-w-0">
+                    <span id="inspector-instrument-icon" class="material-symbols-outlined text-title-lg shrink-0" aria-hidden="true">music_note</span>
+                    <span id="inspector-instrument-label" class="truncate">Lead</span>
+                  </span>
+                  <span class="material-symbols-outlined text-title-md text-dark-on-surface-variant shrink-0" aria-hidden="true">expand_more</span>
+                </button>
+                <div id="instrument-dropdown-menu" role="menu" hidden class="absolute left-0 top-full mt-1 z-30 w-full min-w-[12rem] bg-dark-surface-container-lowest border-2 border-acid-lime rounded-md p-gutter-xs flex flex-col gap-gutter-xs"></div>
+              </div>
+              <div class="relative">
+                <button id="inspector-difficulty-btn" type="button" aria-haspopup="menu" aria-expanded="false" class="w-full h-11 inline-flex items-center justify-between gap-gutter-xs px-gutter-md bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm font-label text-title-md hover:border-acid-lime hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+                  <span class="inline-flex items-center gap-gutter-xs min-w-0">
+                    <span class="material-symbols-outlined text-title-lg shrink-0" aria-hidden="true">signal_cellular_alt</span>
+                    <span id="inspector-difficulty-label" class="truncate">Normal</span>
+                  </span>
+                  <span class="material-symbols-outlined text-title-md text-dark-on-surface-variant shrink-0" aria-hidden="true">expand_more</span>
+                </button>
+                <div id="difficulty-dropdown-menu" role="menu" hidden class="absolute left-0 top-full mt-1 z-30 w-full min-w-[13rem] bg-dark-surface-container-lowest border-2 border-acid-lime rounded-md p-gutter-xs flex flex-col gap-gutter-xs"></div>
+              </div>
+            </div>
+
+            <!-- Action Row -->
+            <footer class="flex items-stretch gap-1.5">
+              <button id="inspector-preview-btn" type="button" aria-label="Preview song" title="Preview song snippet" class="w-11 h-11 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
+                <span id="inspector-preview-icon" class="material-symbols-outlined text-title-lg" aria-hidden="true">play_arrow</span>
+              </button>
+              <button id="inspector-highscores-btn" type="button" aria-label="View highscores" title="Highscores (Top 100)" class="w-11 h-11 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-acid-lime border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-acid-lime transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-title-lg" aria-hidden="true">emoji_events</span>
+              </button>
+              <button id="inspector-edit-btn" type="button" aria-label="Open chart editor" title="Chart editor" class="w-11 h-11 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:bg-dark-surface-container-high hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-title-lg" aria-hidden="true">edit</span>
+              </button>
+              <button id="inspector-queue-btn" type="button" aria-label="Add to queue" title="Add to queue" class="w-11 h-11 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm hover:border-acid-lime hover:text-acid-lime transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-title-lg" aria-hidden="true">playlist_add</span>
+              </button>
+              <button id="inspector-suggest-room-btn" type="button" hidden aria-label="Suggest to multiplayer room" title="Suggest song to room" class="w-11 h-11 shrink-0 inline-flex items-center justify-center bg-dark-surface-container-low text-electric-cyan border border-electric-cyan/50 rounded-sm hover:bg-electric-cyan hover:text-dark-background transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-title-lg" aria-hidden="true">group_add</span>
+              </button>
+              <button id="inspector-play-btn" type="button" class="flex-1 min-w-0 h-11 inline-flex items-center justify-center gap-1 px-gutter-md bg-acid-lime text-dark-background rounded-sm cyber-glow-lime font-label text-title-md hover:bg-dark-primary transition-colors duration-state-change ease-state-change">
+                <span class="truncate">Play song →</span>
+              </button>
+            </footer>
+            <p id="inspector-status" role="status" class="font-body text-body-sm text-electric-cyan m-0 empty:hidden"></p>
           </article>
 
-          <!-- Up Next Session Queue Panel -->
-          <section aria-label="Play queue" class="bg-dark-surface-container-low border border-electric-cyan/30 rounded-md p-gutter-xl flex flex-col gap-gutter-lg cyber-panel">
-            <header class="flex items-center justify-between gap-gutter-md">
-              <div class="flex items-center gap-gutter-sm">
-                <span class="material-symbols-outlined text-headline-md text-acid-lime" aria-hidden="true">queue_music</span>
-                <h2 class="font-headline text-headline-md text-dark-on-surface m-0">
-                  Up next (<span id="queue-count" class="tabular-nums">0</span>)
-                </h2>
+          <!-- Bottom 2 Panels Side-by-Side: Up Next + Playlists -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md items-stretch">
+            <!-- Up Next Session Queue Panel -->
+            <section aria-label="Play queue" class="min-w-0 bg-dark-surface-container-low border border-electric-cyan/30 rounded-md p-gutter-md flex flex-col gap-gutter-sm cyber-panel">
+              <header class="flex items-center justify-between gap-1.5">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="material-symbols-outlined text-title-lg text-acid-lime shrink-0" aria-hidden="true">queue_music</span>
+                  <h2 class="font-headline text-title-md text-dark-on-surface truncate m-0">
+                    Up next (<span id="queue-count" class="tabular-nums">0</span>)
+                  </h2>
+                </div>
+                <button id="clear-queue-btn" type="button" class="px-2 py-0.5 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-label text-label-sm hover:border-dark-error hover:text-dark-error transition-colors duration-state-change ease-state-change shrink-0">
+                  Clear
+                </button>
+              </header>
+
+              <div class="flex items-center justify-between gap-2 px-gutter-sm py-1.5 bg-dark-surface-container border border-border-subtle rounded-sm">
+                <span class="font-label text-body-sm text-dark-on-surface truncate" title="Launch next queued track after results">Auto-start next</span>
+                <button id="autostart-toggle" type="button" role="switch" aria-checked="true" aria-label="Auto-start next song" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border border-border-subtle bg-acid-lime transition-colors duration-state-change ease-state-change">
+                  <span id="autostart-knob" class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-dark-background transition-transform duration-state-change ease-state-change"></span>
+                </button>
               </div>
-              <button id="clear-queue-btn" type="button" class="px-gutter-lg py-gutter-sm bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-lg hover:border-dark-error hover:text-dark-error transition-colors duration-state-change ease-state-change">
-                Clear queue
-              </button>
-            </header>
 
-            <div class="flex items-center justify-between gap-gutter-md p-gutter-md bg-dark-surface-container border border-border-subtle rounded-sm">
-              <div class="flex flex-col gap-gutter-xs">
-                <span class="font-label text-title-md text-dark-on-surface">Auto-start next song</span>
-                <span class="font-body text-body-md text-dark-on-surface-variant">Launch next queued track after results</span>
+              <div id="queue-list" class="flex flex-col gap-1.5 max-h-36 overflow-y-auto pr-0.5"></div>
+              <div id="queue-empty" class="flex-1 flex items-center justify-center p-gutter-sm border border-dashed border-border-subtle rounded-sm text-center">
+                <p class="font-body text-body-sm text-dark-on-surface-variant m-0">Queue is empty.</p>
               </div>
-              <button id="autostart-toggle" type="button" role="switch" aria-checked="true" aria-label="Auto-start next song" class="relative inline-flex h-8 w-14 shrink-0 cursor-pointer rounded-full border border-border-subtle bg-acid-lime transition-colors duration-state-change ease-state-change">
-                <span id="autostart-knob" class="pointer-events-none inline-block h-7 w-7 translate-x-6 rounded-full bg-dark-background transition-transform duration-state-change ease-state-change"></span>
-              </button>
-            </div>
 
-            <div id="queue-list" class="flex flex-col gap-gutter-sm"></div>
-            <div id="queue-empty" class="p-gutter-lg border border-dashed border-border-subtle rounded-sm text-center">
-              <p class="font-body text-title-md text-dark-on-surface-variant m-0">Queue is empty. Hover a track or select Add to queue.</p>
-            </div>
+              <footer class="mt-auto flex items-center justify-between gap-2 pt-1">
+                <span id="queue-total-duration" class="font-mono text-body-sm tabular-nums text-dark-on-surface-variant shrink-0">0:00</span>
+                <button id="play-queue-btn" type="button" class="inline-flex items-center justify-center gap-1 px-gutter-md py-1.5 bg-acid-lime text-dark-background rounded-sm font-label text-label-md hover:bg-dark-primary transition-colors duration-state-change ease-state-change shrink-0">
+                  Play queue →
+                </button>
+              </footer>
+            </section>
 
-            <footer class="flex items-center justify-between gap-gutter-md pt-gutter-xs">
-              <span class="font-mono text-title-md tabular-nums text-dark-on-surface-variant">
-                Total: <span id="queue-total-duration" class="text-dark-on-surface">0:00</span>
-              </span>
-              <button id="play-queue-btn" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-gutter-md bg-acid-lime text-dark-background rounded-sm font-label text-title-lg hover:bg-dark-primary transition-colors duration-state-change ease-state-change">
-                Play queue →
-              </button>
-            </footer>
-          </section>
+            <!-- Saved Playlists Panel -->
+            <section aria-label="Saved playlists" class="min-w-0 bg-dark-surface-container-low border border-electric-cyan/30 rounded-md p-gutter-md flex flex-col gap-gutter-sm cyber-panel">
+              <header class="flex items-center justify-between gap-1.5">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="material-symbols-outlined text-title-lg text-electric-cyan shrink-0" aria-hidden="true">library_music</span>
+                  <h2 class="font-headline text-title-md text-dark-on-surface truncate m-0">
+                    Playlists (<span id="playlists-count" class="tabular-nums">0</span>)
+                  </h2>
+                </div>
+              </header>
 
-          <!-- Saved Playlists Panel -->
-          <section aria-label="Saved playlists" class="bg-dark-surface-container-low border border-electric-cyan/30 rounded-md p-gutter-xl flex flex-col gap-gutter-lg cyber-panel">
-            <header class="flex items-center justify-between gap-gutter-md">
-              <div class="flex items-center gap-gutter-sm">
-                <span class="material-symbols-outlined text-headline-md text-electric-cyan" aria-hidden="true">library_music</span>
-                <h2 class="font-headline text-headline-md text-dark-on-surface m-0">
-                  Playlists (<span id="playlists-count" class="tabular-nums">0</span>)
-                </h2>
-              </div>
-              <form id="home-playlist-create-form" class="flex items-center gap-gutter-xs">
-                <input id="home-playlist-name" type="text" maxlength="80" placeholder="New playlist" class="w-40 px-gutter-md py-gutter-xs bg-dark-surface-container text-dark-on-surface placeholder-dark-outline border border-border-subtle rounded-sm font-body text-body-md focus:border-acid-lime focus:ring-0">
-                <button type="submit" class="px-gutter-md py-gutter-xs bg-dark-surface-container text-acid-lime border border-acid-lime/60 rounded-sm font-label text-label-md hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">Create</button>
+              <form id="home-playlist-create-form" class="flex items-center gap-1">
+                <input id="home-playlist-name" type="text" maxlength="80" placeholder="New playlist" class="flex-1 min-w-0 px-gutter-sm py-1 bg-dark-surface-container text-dark-on-surface placeholder-dark-outline border border-border-subtle rounded-sm font-body text-body-sm focus:border-acid-lime focus:ring-0">
+                <button type="submit" class="px-2 py-1 bg-dark-surface-container text-acid-lime border border-acid-lime/60 rounded-sm font-label text-label-sm hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change shrink-0">Create</button>
               </form>
-            </header>
 
-            <div class="flex items-center gap-gutter-sm">
-              <select id="home-playlist-select" aria-label="Select playlist" class="flex-1 min-w-0 px-gutter-md py-gutter-sm bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-body text-title-md focus:border-acid-lime focus:ring-0"></select>
-              <button id="home-playlist-delete-btn" type="button" aria-label="Delete selected playlist" class="px-gutter-md py-gutter-sm bg-dark-surface-container text-dark-on-surface-variant border border-border-subtle rounded-sm font-label text-label-md hover:border-dark-error hover:text-dark-error transition-colors duration-state-change ease-state-change">Delete</button>
-            </div>
+              <div class="flex items-center gap-1">
+                <select id="home-playlist-select" aria-label="Select playlist" class="flex-1 min-w-0 px-gutter-sm py-1 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-body text-body-sm focus:border-acid-lime focus:ring-0"></select>
+                <button id="home-playlist-delete-btn" type="button" aria-label="Delete selected playlist" title="Delete playlist" class="px-2 py-1 bg-dark-surface-container text-dark-on-surface-variant border border-border-subtle rounded-sm font-label text-label-sm hover:border-dark-error hover:text-dark-error transition-colors duration-state-change ease-state-change shrink-0">Del</button>
+              </div>
 
-            <div id="home-playlist-tracks" class="flex flex-col gap-gutter-sm"></div>
-            <div id="home-playlist-empty" class="p-gutter-lg border border-dashed border-border-subtle rounded-sm text-center">
-              <p class="font-body text-body-md text-dark-on-surface-variant m-0">Create a playlist or click + on a selected song.</p>
-            </div>
+              <div id="home-playlist-tracks" class="flex flex-col gap-1.5 max-h-36 overflow-y-auto pr-0.5"></div>
+              <div id="home-playlist-empty" class="flex-1 flex items-center justify-center p-gutter-sm border border-dashed border-border-subtle rounded-sm text-center">
+                <p class="font-body text-body-sm text-dark-on-surface-variant m-0">Create a playlist or click + above.</p>
+              </div>
 
-            <footer class="flex items-center justify-end gap-gutter-md">
-              <button id="home-playlist-play-btn" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-gutter-md bg-electric-cyan text-dark-background rounded-sm font-label text-title-lg hover:bg-dark-tertiary-container transition-colors duration-state-change ease-state-change">
-                Play playlist →
-              </button>
-            </footer>
-          </section>
+              <footer class="mt-auto flex items-center justify-end pt-1">
+                <button id="home-playlist-play-btn" type="button" class="w-full inline-flex items-center justify-center gap-1 px-gutter-md py-1.5 bg-electric-cyan text-dark-background rounded-sm font-label text-label-md hover:bg-dark-tertiary-container transition-colors duration-state-change ease-state-change">
+                  Play playlist →
+                </button>
+              </footer>
+            </section>
+          </div>
         </aside>
       </div>
     </div>
+
+    <!-- Floating Jump to Top Button -->
+    <button id="jump-to-top-btn" type="button" hidden aria-label="Jump to top" title="Jump to top"
+      class="fixed bottom-5 left-5 z-40 inline-flex items-center gap-1.5 px-gutter-md py-gutter-sm bg-dark-surface-container-lowest/95 text-acid-lime border border-acid-lime/70 rounded-sm cyber-glow-lime font-label text-label-md hover:bg-acid-lime hover:text-dark-background transition-colors duration-state-change ease-state-change">
+      <span class="material-symbols-outlined text-title-md" aria-hidden="true">arrow_upward</span>
+      <span>Jump to top</span>
+    </button>
 
     <!-- Import Song Modal -->
     <dialog id="import-song-modal" aria-labelledby="import-song-modal-title" class="w-full max-w-2xl bg-dark-surface-container-low text-dark-on-surface border border-electric-cyan/40 rounded-md p-gutter-xl cyber-panel backdrop:bg-dark-scrim/80">
@@ -734,9 +846,29 @@ export function mountHomeView(root, {
                 <label class="ml-2"><input type="checkbox" name="part_lead" checked> Lead</label>
                 <label class="ml-2"><input type="checkbox" name="part_bass" checked> Bass</label>
                 <label class="ml-2"><input type="checkbox" name="part_drums" checked> Drums</label>
-                <label class="ml-2"><input type="checkbox" name="part_keys"> Keys</label>
+                <label class="ml-2"><input type="checkbox" name="part_keys"> Keys (N/A)</label>
               </span>
               <button type="submit" class="px-gutter-md py-1.5 bg-electric-cyan text-dark-background rounded-xs font-label text-label-md hover:bg-dark-tertiary-container">Save song</button>
+            </div>
+            <div class="grid grid-cols-3 gap-gutter-xs pt-gutter-xs border-t border-border-subtle/50">
+              <label class="flex items-center justify-between gap-1 text-body-sm text-dark-on-surface-variant">
+                <span>Lead diff</span>
+                <select name="diff_lead" class="px-1.5 py-1 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm">
+                  <option value="">N/A</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
+                </select>
+              </label>
+              <label class="flex items-center justify-between gap-1 text-body-sm text-dark-on-surface-variant">
+                <span>Bass diff</span>
+                <select name="diff_bass" class="px-1.5 py-1 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm">
+                  <option value="">N/A</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
+                </select>
+              </label>
+              <label class="flex items-center justify-between gap-1 text-body-sm text-dark-on-surface-variant">
+                <span>Drums diff</span>
+                <select name="diff_drums" class="px-1.5 py-1 bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-xs font-mono text-body-sm">
+                  <option value="">N/A</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
+                </select>
+              </label>
             </div>
           </form>
         </div>
@@ -831,6 +963,19 @@ export function mountHomeView(root, {
       if (homeState.year !== "all" && t.year !== homeState.year) return false;
       if (homeState.genre !== "all" && t.genre !== homeState.genre) return false;
       if (homeState.instrument !== "all" && !t.parts[homeState.instrument]) return false;
+      if (homeState.rating !== "all") {
+        const checkParts = homeState.instrument !== "all"
+          ? [homeState.instrument]
+          : RATING_PARTS.filter(p => Boolean(t.parts[p]));
+        if (homeState.rating === "unrated") {
+          if (!trackNeedsRating(t)) return false;
+        } else if (homeState.rating === "rated") {
+          if (!checkParts.some(p => getTrackPartRating(t, p) !== null)) return false;
+        } else {
+          const targetRating = Number(homeState.rating);
+          if (!checkParts.some(p => getTrackPartRating(t, p) === targetRating)) return false;
+        }
+      }
       if (q && !`${t.title} ${t.artist} ${t.album} ${t.genre} ${t.packageName}`.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -839,6 +984,16 @@ export function mountHomeView(root, {
   function renderSourceCounts() {
     const serverCount = tracks.filter(t => t.source === "server").length;
     const localCount = tracks.length - serverCount;
+    const unratedCount = tracks.filter(trackNeedsRating).length;
+    const unratedEl = el("#unrated-count");
+    if (unratedEl) unratedEl.textContent = String(unratedCount);
+    const unratedBtn = el("#filter-unrated-btn");
+    if (unratedBtn) {
+      const active = homeState.rating === "unrated";
+      unratedBtn.className = active
+        ? "px-gutter-md py-1.5 bg-electric-cyan text-dark-background border border-electric-cyan rounded-sm font-label text-label-md transition-colors duration-state-change ease-state-change"
+        : "px-gutter-md py-1.5 bg-dark-surface-container text-electric-cyan border border-electric-cyan/40 rounded-sm font-label text-label-md hover:border-electric-cyan transition-colors duration-state-change ease-state-change";
+    }
     const map = { all: `All (${tracks.length})`, server: `Server (${serverCount})`, local: `Local PC (${localCount})` };
     root.querySelectorAll(".source-pill").forEach(pill => {
       const key = pill.dataset.sourceFilter;
@@ -900,83 +1055,72 @@ export function mountHomeView(root, {
     });
   }
 
-  function renderTrackList() {
-    const list = el("#track-list");
-    const empty = el("#empty-state");
-    const items = filteredTracks();
-    el("#visible-count").textContent = String(items.length);
-
-    if (!items.length) {
-      list.innerHTML = "";
-      empty.hidden = false;
-      el("#empty-state-msg").textContent = tracks.length
-        ? "Clear your filters to see all available tracks."
-        : "No songs in the database yet. Run scripts/upload-songs-to-r2.mjs and import songs-manifest.json under Settings → Database catalog, or click Import song for a local .con file.";
-      return;
-    }
-    empty.hidden = true;
-
-    if (!items.some(t => t.id === homeState.selectedId)) {
-      homeState.selectedId = items[0].id;
-    }
-
-    list.innerHTML = items.map(t => {
-      const selected = t.id === homeState.selectedId;
-      const borderClass = selected
-        ? "border-2 border-ember-coral bg-dark-surface-container"
-        : "border border-border-subtle bg-dark-surface-container-low hover:bg-dark-surface-container hover:border-dark-outline";
-      const badge = t.midiUrl
-        ? `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-electric-cyan shrink-0">DB</span>`
-        : t.source === "server"
-          ? `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-electric-cyan shrink-0">SERVER</span>`
-          : `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-acid-lime shrink-0">.CON</span>`;
-      const partBadges = Object.keys(t.parts).map((part, i) => {
-        const levels = t.parts[part] || [];
-        return `<span class="px-2 py-0.5 bg-dark-surface-container-lowest border border-border-subtle border-b-2 ${LANE_BORDER[i % 5]} rounded-xs font-label text-label-md text-dark-on-surface whitespace-nowrap shrink-0">${esc(PART_NAMES[part] || part)} ${levels.length ? `· ${levels.length}` : ""}</span>`;
-      }).join("");
-
-      const currentArt = t.coverArtUrl || (t.artId ? (getCachedArtworkUrl(t.artId) || "") : "");
-      const artSlotAttr = !t.coverArtUrl && t.artId ? ` data-art-slot="${esc(t.artId)}" data-art-title="${esc(t.title)}"` : "";
-      return `
-        <div role="button" tabindex="0" data-track-id="${esc(t.id)}"
-          class="track-row group relative flex items-stretch justify-between ${borderClass} rounded-md overflow-hidden transition-colors duration-state-change ease-state-change cursor-pointer">
-          <div${artSlotAttr} class="relative w-28 sm:w-32 shrink-0 self-stretch bg-dark-surface-container-lowest border-r border-border-subtle flex items-center justify-center overflow-hidden">
-            ${renderArtwork(currentArt, t.title)}
-            <div class="wf-row-preview-overlay wf-preview-overlay" hidden></div>
-          </div>
-          <div class="flex-1 min-w-0 flex flex-col justify-between gap-2 p-gutter-md pr-24">
-            <div class="flex items-start justify-between gap-2 min-w-0">
-              <div class="flex items-center gap-2 min-w-0">
-                <h3 class="font-title text-title-lg text-dark-on-surface truncate m-0">${esc(t.title)}</h3>
-                ${badge}
-              </div>
-              <span class="font-mono text-title-md tabular-nums text-dark-on-surface-variant shrink-0">${esc(t.duration)}</span>
-            </div>
-            <p class="font-body text-body-md text-dark-on-surface-variant truncate m-0">${esc([t.artist, t.album, t.year].filter(Boolean).join(" · "))}</p>
-            <div class="flex flex-nowrap items-center gap-1.5 overflow-x-auto wf-no-scrollbar">
-              ${partBadges}
-            </div>
-          </div>
-          <div class="absolute bottom-2 right-2 flex items-center gap-1.5">
-            <button type="button" data-highscores="${esc(t.id)}" aria-label="Highscores for ${esc(t.title)}" title="Highscores"
-              class="w-9 h-9 inline-flex items-center justify-center bg-dark-surface-container-lowest/90 text-electric-cyan border border-electric-cyan/40 rounded-sm hover:bg-electric-cyan hover:text-dark-background transition-all duration-150">
-              <span class="material-symbols-outlined text-title-lg" aria-hidden="true">emoji_events</span>
-            </button>
-            <button type="button" data-queue-add="${esc(t.id)}" aria-label="Add ${esc(t.title)} to queue" title="Add to queue"
-              class="wf-card-queue-btn w-9 h-9 inline-flex items-center justify-center bg-dark-surface-container-lowest/90 text-acid-lime border border-acid-lime/50 rounded-sm hover:bg-acid-lime hover:text-dark-background transition-all duration-150">
-              <span class="material-symbols-outlined text-title-lg" aria-hidden="true">playlist_add</span>
-            </button>
-          </div>
-        </div>
-      `;
+  function buildTrackRowHtml(t) {
+    const selected = t.id === homeState.selectedId;
+    const borderClass = selected
+      ? "border-2 border-ember-coral bg-dark-surface-container"
+      : "border border-border-subtle bg-dark-surface-container-low hover:bg-dark-surface-container hover:border-dark-outline";
+    const badge = t.midiUrl
+      ? `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-electric-cyan shrink-0">DB</span>`
+      : t.source === "server"
+        ? `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-electric-cyan shrink-0">SERVER</span>`
+        : `<span class="px-gutter-sm py-0.5 bg-dark-surface-container-lowest border border-border-subtle rounded-xs font-label text-label-sm uppercase text-acid-lime shrink-0">.CON</span>`;
+    const partBadges = Object.keys(t.parts).map((part, i) => {
+      const rating = getTrackPartRating(t, part);
+      const ratingText = formatPartRating(t, part);
+      const ratingCls = rating ? "text-dark-on-surface" : "text-dark-on-surface-variant";
+      return `<span class="px-2 py-0.5 bg-dark-surface-container-lowest border border-border-subtle border-b-2 ${LANE_BORDER[i % 5]} rounded-xs font-label text-label-md text-dark-on-surface whitespace-nowrap shrink-0">${esc(PART_NAMES[part] || part)} · <span class="${ratingCls}">${ratingText}</span></span>`;
     }).join("");
 
-    list.querySelectorAll(".track-row").forEach(row => {
+    const currentArt = t.coverArtUrl || (t.artId ? (getCachedArtworkUrl(t.artId) || "") : "");
+    const artSlotAttr = !t.coverArtUrl && t.artId ? ` data-art-slot="${esc(t.artId)}" data-art-title="${esc(t.title)}"` : "";
+    return `
+      <div role="button" tabindex="0" data-track-id="${esc(t.id)}"
+        class="track-row group relative flex items-stretch justify-between ${borderClass} rounded-md overflow-hidden transition-colors duration-state-change ease-state-change cursor-pointer">
+        <div${artSlotAttr} class="relative w-28 sm:w-32 shrink-0 self-stretch bg-dark-surface-container-lowest border-r border-border-subtle flex items-center justify-center overflow-hidden">
+          ${renderArtwork(currentArt, t.title)}
+          <div class="wf-row-preview-overlay wf-preview-overlay" hidden></div>
+        </div>
+        <div class="flex-1 min-w-0 flex flex-col justify-between gap-2 p-gutter-md pr-24">
+          <div class="flex items-start justify-between gap-2 min-w-0">
+            <div class="flex items-center gap-2 min-w-0">
+              <h3 class="font-title text-title-lg text-dark-on-surface truncate m-0">${esc(t.title)}</h3>
+              ${badge}
+            </div>
+            <span class="font-mono text-title-md tabular-nums text-dark-on-surface-variant shrink-0">${esc(t.duration)}</span>
+          </div>
+          <p class="font-body text-body-md text-dark-on-surface-variant truncate m-0">${esc([t.artist, t.album, t.year].filter(Boolean).join(" · "))}</p>
+          <div class="flex flex-nowrap items-center gap-1.5 overflow-x-auto wf-no-scrollbar">
+            ${partBadges}
+          </div>
+        </div>
+        <div class="absolute bottom-2 right-2 flex items-center gap-1.5">
+          <button type="button" data-highscores="${esc(t.id)}" aria-label="Highscores for ${esc(t.title)}" title="Highscores"
+            class="w-9 h-9 inline-flex items-center justify-center bg-dark-surface-container-lowest/90 text-electric-cyan border border-electric-cyan/40 rounded-sm hover:bg-electric-cyan hover:text-dark-background transition-all duration-150">
+            <span class="material-symbols-outlined text-title-lg" aria-hidden="true">emoji_events</span>
+          </button>
+          <button type="button" data-queue-add="${esc(t.id)}" aria-label="Add ${esc(t.title)} to queue" title="Add to queue"
+            class="wf-card-queue-btn w-9 h-9 inline-flex items-center justify-center bg-dark-surface-container-lowest/90 text-acid-lime border border-acid-lime/50 rounded-sm hover:bg-acid-lime hover:text-dark-background transition-all duration-150">
+            <span class="material-symbols-outlined text-title-lg" aria-hidden="true">playlist_add</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindTrackRows(container) {
+    container.forEach(row => {
       const track = tracks.find(t => t.id === row.dataset.trackId);
       row.addEventListener("click", e => {
         if (e.target.closest("[data-queue-add]") || e.target.closest("[data-highscores]")) return;
+        const prevSelected = el("#track-list .track-row.border-ember-coral");
+        if (prevSelected && prevSelected !== row) {
+          prevSelected.classList.remove("border-2", "border-ember-coral", "bg-dark-surface-container");
+          prevSelected.classList.add("border", "border-border-subtle", "bg-dark-surface-container-low", "hover:bg-dark-surface-container", "hover:border-dark-outline");
+        }
         homeState.selectedId = row.dataset.trackId;
-        renderTrackList();
+        row.classList.remove("border", "border-border-subtle", "bg-dark-surface-container-low", "hover:bg-dark-surface-container", "hover:border-dark-outline");
+        row.classList.add("border-2", "border-ember-coral", "bg-dark-surface-container");
         renderInspector();
       });
       row.addEventListener("mouseenter", () => {
@@ -987,23 +1131,121 @@ export function mountHomeView(root, {
       });
     });
 
-    list.querySelectorAll("[data-queue-add]").forEach(btn => {
-      btn.addEventListener("click", e => {
+    container.forEach(row => {
+      const qBtn = row.querySelector("[data-queue-add]");
+      qBtn?.addEventListener("click", e => {
         e.stopPropagation();
-        addToQueue(btn.dataset.queueAdd);
+        addToQueue(qBtn.dataset.queueAdd);
       });
-    });
-
-    list.querySelectorAll("[data-highscores]").forEach(btn => {
-      btn.addEventListener("click", e => {
+      const hsBtn = row.querySelector("[data-highscores]");
+      hsBtn?.addEventListener("click", e => {
         e.stopPropagation();
-        const track = tracks.find(t => t.id === btn.dataset.highscores);
+        const track = tracks.find(t => t.id === hsBtn.dataset.highscores);
         if (track) openHighscoresModal(track);
       });
     });
+  }
 
+  function updateSentinelUI(totalFiltered, shownCount) {
+    const sentinel = el("#track-list-sentinel");
+    if (!sentinel) return;
+    const hasMoreLocal = shownCount < totalFiltered;
+    if (!hasMoreLocal && !isCatalogStreaming) {
+      sentinel.hidden = true;
+      sentinel.innerHTML = "";
+      return;
+    }
+    sentinel.hidden = false;
+    if (isCatalogStreaming) {
+      sentinel.innerHTML = `
+        <span class="wf-spinner wf-spinner-sm" aria-hidden="true"></span>
+        <span>${hasMoreLocal ? `Showing ${shownCount} of ${totalFiltered} · loading more from database (${streamedLoadedCount} fetched)…` : `Loading more songs from database (${streamedLoadedCount} fetched)…`}</span>
+      `;
+    } else if (hasMoreLocal) {
+      sentinel.innerHTML = `
+        <span class="wf-spinner wf-spinner-sm" aria-hidden="true"></span>
+        <span>Showing ${shownCount} of ${totalFiltered} tracks</span>
+        <button type="button" id="track-list-load-more-btn" class="px-gutter-md py-1 bg-dark-surface-container text-electric-cyan border border-electric-cyan/40 rounded-xs font-label text-label-sm hover:border-electric-cyan">Load more</button>
+      `;
+      sentinel.querySelector("#track-list-load-more-btn")?.addEventListener("click", appendMoreTracks);
+    }
+  }
+
+  function appendMoreTracks() {
+    if (closed) return;
+    const list = el("#track-list");
+    if (!list || !renderedTrackItems.length) return;
+    const currentRows = list.querySelectorAll(".track-row").length;
+    if (currentRows >= renderedTrackItems.length) return;
+    const nextLimit = Math.min(renderedTrackItems.length, currentRows + CATALOG_PAGE_SIZE);
+    renderedLimit = nextLimit;
+    const slice = renderedTrackItems.slice(currentRows, nextLimit);
+    if (!slice.length) return;
+    const startIdx = currentRows;
+    list.insertAdjacentHTML("beforeend", slice.map(buildTrackRowHtml).join(""));
+    const allRows = [...list.querySelectorAll(".track-row")];
+    const newRows = allRows.slice(startIdx);
+    bindTrackRows(newRows);
     updatePreviewVisuals();
-    for (const t of items) ensureArtworkLoaded(t);
+    for (const t of slice) ensureArtworkLoaded(t);
+    updateSentinelUI(renderedTrackItems.length, allRows.length);
+  }
+
+  function ensureSentinelObserver() {
+    const sentinel = el("#track-list-sentinel");
+    if (!sentinel || sentinelObserver || typeof IntersectionObserver === "undefined") return;
+    sentinelObserver = new IntersectionObserver(entries => {
+      if (closed) return;
+      if (entries.some(entry => entry.isIntersecting)) {
+        appendMoreTracks();
+      }
+    }, { rootMargin: "320px 0px" });
+    sentinelObserver.observe(sentinel);
+  }
+
+  function renderTrackList({ ensureSelectedVisible = false } = {}) {
+    const list = el("#track-list");
+    const empty = el("#empty-state");
+    const loadingBox = el("#catalog-loading-state");
+    const items = filteredTracks();
+    renderedTrackItems = items;
+    el("#visible-count").textContent = String(items.length);
+
+    if (!items.length) {
+      list.innerHTML = "";
+      if (isCatalogLoading) {
+        if (loadingBox) loadingBox.hidden = false;
+        empty.hidden = true;
+      } else {
+        if (loadingBox) loadingBox.hidden = true;
+        empty.hidden = false;
+        el("#empty-state-msg").textContent = tracks.length
+          ? "Clear your filters to see all available tracks."
+          : "No songs in the database yet. Run scripts/upload-songs-to-r2.mjs and import songs-manifest.json under Settings → Database catalog, or click Import song for a local .con file.";
+      }
+      updateSentinelUI(0, 0);
+      return;
+    }
+
+    if (loadingBox) loadingBox.hidden = true;
+    empty.hidden = true;
+
+    let selIdx = items.findIndex(t => t.id === homeState.selectedId);
+    if (selIdx < 0) {
+      homeState.selectedId = items[0].id;
+      selIdx = 0;
+    }
+    if (ensureSelectedVisible && selIdx >= renderedLimit) {
+      renderedLimit = Math.min(items.length, selIdx + 10);
+    }
+
+    const visibleSlice = items.slice(0, renderedLimit);
+    list.innerHTML = visibleSlice.map(buildTrackRowHtml).join("");
+    bindTrackRows([...list.querySelectorAll(".track-row")]);
+    updatePreviewVisuals();
+    for (const t of visibleSlice) ensureArtworkLoaded(t);
+    updateSentinelUI(items.length, visibleSlice.length);
+    ensureSentinelObserver();
   }
 
   function closeInspectorMenus() {
@@ -1035,9 +1277,14 @@ export function mountHomeView(root, {
     el("#inspector-eyebrow").textContent = [t.genre.toUpperCase(), `${t.bpm} BPM`, t.year].filter(Boolean).join(" / ");
     el("#inspector-title").textContent = t.title;
     el("#inspector-subtitle").textContent = `${t.artist} · ${t.album}`;
-    el("#inspector-instruments").innerHTML = Object.keys(t.parts).map((part, i) =>
-      `<span class="px-gutter-md py-gutter-xs bg-dark-surface-container-lowest border border-border-subtle border-b-2 ${LANE_BORDER[i % 5]} rounded-xs font-label text-label-lg text-dark-on-surface whitespace-nowrap">${esc(PART_NAMES[part] || part)}</span>`
-    ).join("");
+    el("#inspector-instruments").innerHTML = Object.keys(t.parts).map((part, i) => {
+      const rating = getTrackPartRating(t, part);
+      const ratingText = formatPartRating(t, part);
+      const ratingCls = rating ? "text-acid-lime" : "text-dark-on-surface-variant";
+      return `<span class="px-gutter-md py-gutter-xs bg-dark-surface-container-lowest border border-border-subtle border-b-2 ${LANE_BORDER[i % 5]} rounded-xs font-label text-label-lg text-dark-on-surface whitespace-nowrap">${esc(PART_NAMES[part] || part)} · <span class="${ratingCls}">${ratingText}</span></span>`;
+    }).join("");
+
+    renderAdminRatingsEditor(t);
 
     const { part, level } = ensureValidPartAndDiff(t);
     el("#inspector-instrument-icon").textContent = INST_ICONS[part] || "music_note";
@@ -1079,11 +1326,95 @@ export function mountHomeView(root, {
     updatePreviewButtonIcon();
   }
 
+  function renderAdminRatingsEditor(t) {
+    const box = el("#inspector-admin-ratings");
+    if (!box) return;
+    if (!isAdminUser || !t?.docId) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    const editableParts = RATING_PARTS.filter(p => Boolean(t.parts[p]));
+    const hasKeys = Boolean(t.parts.keys);
+    const hasNextUnrated = tracks.some(x => x.id !== t.id && trackNeedsRating(x));
+    box.hidden = false;
+    box.innerHTML = `
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-label text-label-sm uppercase tracking-wider text-electric-cyan">Admin · Set difficulties (1–5)</span>
+        ${hasNextUnrated ? `<button type="button" id="admin-next-unrated-btn" class="px-2 py-0.5 bg-dark-surface-container-lowest text-acid-lime border border-acid-lime/50 rounded-xs font-label text-label-sm hover:bg-acid-lime hover:text-dark-background transition-colors">Next N/A →</button>` : ""}
+      </div>
+      <div class="flex flex-col gap-1.5">
+        ${editableParts.map(p => {
+          const cur = getTrackPartRating(t, p);
+          const choices = [null, 1, 2, 3, 4, 5];
+          return `
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-label text-body-sm text-dark-on-surface w-16">${esc(PART_NAMES[p] || p)}</span>
+              <div class="flex items-center gap-1">
+                ${choices.map(val => {
+                  const active = val === cur;
+                  const label = val === null ? "N/A" : String(val);
+                  return `<button type="button" data-set-part="${esc(p)}" data-set-val="${val === null ? "" : val}"
+                    class="min-w-[2rem] px-1.5 py-0.5 rounded-xs font-mono text-label-sm border transition-colors ${active ? "bg-acid-lime text-dark-background border-acid-lime font-bold" : "bg-dark-surface-container-lowest text-dark-on-surface-variant border-border-subtle hover:border-electric-cyan hover:text-dark-on-surface"}">${label}</button>`;
+                }).join("")}
+              </div>
+            </div>
+          `;
+        }).join("")}
+        ${hasKeys ? `<div class="flex items-center justify-between gap-2 opacity-75"><span class="font-label text-body-sm text-dark-on-surface-variant w-16">Keys</span><span class="font-mono text-label-sm text-dark-on-surface-variant">N/A (not rated)</span></div>` : ""}
+      </div>
+      <span id="admin-rating-status" role="status" class="font-body text-body-sm text-acid-lime empty:hidden"></span>
+    `;
+
+    const nextBtn = box.querySelector("#admin-next-unrated-btn");
+    if (nextBtn) {
+      nextBtn.addEventListener("click", () => {
+        const idx = tracks.findIndex(x => x.id === t.id);
+        const ordered = [...tracks.slice(idx + 1), ...tracks.slice(0, Math.max(0, idx))];
+        const nextTrack = ordered.find(trackNeedsRating);
+        if (!nextTrack) return;
+        homeState.selectedId = nextTrack.id;
+        renderTrackList({ ensureSelectedVisible: true });
+        renderInspector();
+        const row = el(`#track-list [data-track-id="${CSS.escape(nextTrack.id)}"]`);
+        row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+    }
+
+    box.querySelectorAll("[data-set-part]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const part = btn.dataset.setPart;
+        const val = btn.dataset.setVal ? Number(btn.dataset.setVal) : null;
+        const nextDiffs = { ...(t.difficulties || {}), [part]: val };
+        if (t.parts.keys) nextDiffs.keys = null;
+        const statusEl = box.querySelector("#admin-rating-status");
+        if (statusEl) statusEl.textContent = `Saving ${PART_NAMES[part] || part}…`;
+        try {
+          const saved = await updateSongDifficulties(t.docId, nextDiffs, t.parts);
+          if (closed) return;
+          t.difficulties = saved;
+          void writeCatalogCache(tracks);
+          const prevScroll = el("#track-list")?.parentElement?.scrollTop || window.scrollY;
+          renderSourceCounts();
+          renderTrackList({ ensureSelectedVisible: true });
+          renderInspector();
+          const refreshedStatus = el("#admin-rating-status");
+          if (refreshedStatus) refreshedStatus.textContent = `Saved ${PART_NAMES[part] || part}: ${val ? `${val}/5` : "N/A"}`;
+          if (typeof prevScroll === "number") window.scrollTo({ top: prevScroll });
+        } catch (err) {
+          if (statusEl) statusEl.textContent = err?.message || "Could not save difficulty rating.";
+        }
+      });
+    });
+  }
+
   function makeEntry(track, part, level) {
     return {
       key: track.key,
       docId: track.docId || undefined,
       title: track.title,
+      artist: track.artist || "",
+      genre: track.genre || "",
       bpm: track.bpm || 120,
       fileId: track.fileId,
       songId: track.songId,
@@ -1125,7 +1456,7 @@ export function mountHomeView(root, {
     toggle.setAttribute("aria-checked", String(auto));
     toggle.classList.toggle("bg-acid-lime", auto);
     toggle.classList.toggle("bg-dark-surface-container-high", !auto);
-    knob.classList.toggle("translate-x-6", auto);
+    knob.classList.toggle("translate-x-5", auto);
     knob.classList.toggle("translate-x-0", !auto);
 
     if (!homeState.queue.length) {
@@ -1143,24 +1474,23 @@ export function mountHomeView(root, {
       const diffLabel = difficulties[item.difficulty]?.label || item.difficulty;
       const partLabel = PART_NAMES[item.instrument] || item.instrument;
       return `
-        <div class="flex items-center justify-between gap-gutter-md p-gutter-md bg-dark-surface-container border border-border-subtle rounded-sm">
-          <div class="flex items-center gap-gutter-md min-w-0">
-            <span class="font-mono text-title-md tabular-nums text-acid-lime">${idx + 1}.</span>
+        <div class="flex items-center justify-between gap-1.5 p-2 bg-dark-surface-container border border-border-subtle rounded-sm">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="font-mono text-body-sm tabular-nums text-acid-lime">${idx + 1}.</span>
             <div class="flex flex-col min-w-0">
-              <span class="font-label text-title-md text-dark-on-surface truncate">${esc(item.title)}</span>
-              <span class="font-body text-body-md text-dark-on-surface-variant">${esc(partLabel)} · ${esc(diffLabel)}</span>
+              <span class="font-label text-body-sm text-dark-on-surface truncate">${esc(item.title)}</span>
+              <span class="font-body text-label-sm text-dark-on-surface-variant truncate">${esc(partLabel)} · ${esc(diffLabel)}</span>
             </div>
           </div>
-          <div class="flex items-center gap-1 shrink-0">
-            <span class="font-mono text-title-md tabular-nums text-dark-on-surface-variant mr-1">${esc(item.duration || fmtTime(item.seconds))}</span>
-            <button type="button" data-q-up="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="Move up" class="w-8 h-8 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-acid-lime disabled:opacity-35">
-              <span class="material-symbols-outlined text-title-lg" aria-hidden="true">keyboard_arrow_up</span>
+          <div class="flex items-center gap-0.5 shrink-0">
+            <button type="button" data-q-up="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="Move up" class="w-6 h-6 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-acid-lime disabled:opacity-35">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">keyboard_arrow_up</span>
             </button>
-            <button type="button" data-q-down="${idx}" ${idx === homeState.queue.length - 1 ? "disabled" : ""} aria-label="Move down" class="w-8 h-8 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-acid-lime disabled:opacity-35">
-              <span class="material-symbols-outlined text-title-lg" aria-hidden="true">keyboard_arrow_down</span>
+            <button type="button" data-q-down="${idx}" ${idx === homeState.queue.length - 1 ? "disabled" : ""} aria-label="Move down" class="w-6 h-6 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-acid-lime disabled:opacity-35">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">keyboard_arrow_down</span>
             </button>
-            <button type="button" data-q-rm="${idx}" aria-label="Remove from queue" class="w-8 h-8 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-dark-error hover:text-dark-error">
-              <span class="material-symbols-outlined text-title-lg" aria-hidden="true">close</span>
+            <button type="button" data-q-rm="${idx}" aria-label="Remove from queue" class="w-6 h-6 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-dark-error hover:text-dark-error">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
             </button>
           </div>
         </div>
@@ -1217,22 +1547,22 @@ export function mountHomeView(root, {
     }
     empty.hidden = true;
     listWrap.innerHTML = active.entries.map((entry, idx) => `
-      <div class="flex items-center justify-between gap-gutter-md p-gutter-sm px-gutter-md bg-dark-surface-container border border-border-subtle rounded-sm">
-        <div class="flex items-center gap-gutter-sm min-w-0">
+      <div class="flex items-center justify-between gap-1.5 p-2 bg-dark-surface-container border border-border-subtle rounded-sm">
+        <div class="flex items-center gap-1.5 min-w-0">
           <span class="font-mono text-body-sm text-electric-cyan">${idx + 1}.</span>
           <div class="flex flex-col min-w-0">
-            <span class="font-label text-body-md text-dark-on-surface truncate">${esc(entry.title)}</span>
-            <span class="font-body text-body-sm text-dark-on-surface-variant">${esc(PART_NAMES[entry.instrument] || entry.instrument)} · ${esc(difficulties[entry.difficulty]?.label || entry.difficulty)}</span>
+            <span class="font-label text-body-sm text-dark-on-surface truncate">${esc(entry.title)}</span>
+            <span class="font-body text-label-sm text-dark-on-surface-variant truncate">${esc(PART_NAMES[entry.instrument] || entry.instrument)} · ${esc(difficulties[entry.difficulty]?.label || entry.difficulty)}</span>
           </div>
         </div>
-        <div class="flex items-center gap-1 shrink-0">
-          <button type="button" data-pl-up="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="Move up" class="w-7 h-7 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-acid-lime disabled:opacity-35">
+        <div class="flex items-center gap-0.5 shrink-0">
+          <button type="button" data-pl-up="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="Move up" class="w-6 h-6 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-acid-lime disabled:opacity-35">
             <span class="material-symbols-outlined text-title-md" aria-hidden="true">keyboard_arrow_up</span>
           </button>
-          <button type="button" data-pl-down="${idx}" ${idx === active.entries.length - 1 ? "disabled" : ""} aria-label="Move down" class="w-7 h-7 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-acid-lime disabled:opacity-35">
+          <button type="button" data-pl-down="${idx}" ${idx === active.entries.length - 1 ? "disabled" : ""} aria-label="Move down" class="w-6 h-6 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-acid-lime disabled:opacity-35">
             <span class="material-symbols-outlined text-title-md" aria-hidden="true">keyboard_arrow_down</span>
           </button>
-          <button type="button" data-pl-rm="${idx}" aria-label="Remove from playlist" class="w-7 h-7 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-dark-error hover:text-dark-error">
+          <button type="button" data-pl-rm="${idx}" aria-label="Remove from playlist" class="w-6 h-6 inline-flex items-center justify-center bg-dark-surface-container-low border border-border-subtle rounded-xs hover:border-dark-error hover:text-dark-error">
             <span class="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
           </button>
         </div>
@@ -1292,27 +1622,39 @@ export function mountHomeView(root, {
   }
 
   // Filters & actions wiring
+  const onFilterChange = () => {
+    renderedLimit = CATALOG_PAGE_SIZE;
+    renderTrackList();
+    renderInspector();
+  };
   root.querySelectorAll(".source-pill").forEach(pill => pill.addEventListener("click", () => {
     homeState.source = pill.dataset.sourceFilter;
     renderSourceCounts();
-    renderTrackList();
-    renderInspector();
+    onFilterChange();
   }));
   el("#filter-search").value = homeState.search;
-  el("#filter-search").addEventListener("input", e => { homeState.search = e.target.value; renderTrackList(); renderInspector(); });
-  el("#filter-artist").addEventListener("change", e => { homeState.artist = e.target.value; updateAlbumFilter(); renderTrackList(); renderInspector(); });
-  el("#filter-album").addEventListener("change", e => { homeState.album = e.target.value; renderTrackList(); renderInspector(); });
-  el("#filter-year").addEventListener("change", e => { homeState.year = e.target.value; renderTrackList(); renderInspector(); });
-  el("#filter-genre").addEventListener("change", e => { homeState.genre = e.target.value; renderTrackList(); renderInspector(); });
-  el("#filter-instrument").addEventListener("change", e => { homeState.instrument = e.target.value; renderTrackList(); renderInspector(); });
+  el("#filter-search").addEventListener("input", e => { homeState.search = e.target.value; onFilterChange(); });
+  el("#filter-artist").addEventListener("change", e => { homeState.artist = e.target.value; updateAlbumFilter(); onFilterChange(); });
+  el("#filter-album").addEventListener("change", e => { homeState.album = e.target.value; onFilterChange(); });
+  el("#filter-year").addEventListener("change", e => { homeState.year = e.target.value; onFilterChange(); });
+  el("#filter-genre").addEventListener("change", e => { homeState.genre = e.target.value; onFilterChange(); });
+  el("#filter-instrument").addEventListener("change", e => { homeState.instrument = e.target.value; onFilterChange(); });
+  el("#filter-rating").value = homeState.rating;
+  el("#filter-rating").addEventListener("change", e => { homeState.rating = e.target.value; renderSourceCounts(); onFilterChange(); });
+  el("#filter-unrated-btn").addEventListener("click", () => {
+    homeState.rating = homeState.rating === "unrated" ? "all" : "unrated";
+    el("#filter-rating").value = homeState.rating;
+    renderSourceCounts();
+    onFilterChange();
+  });
   el("#reset-filters-btn").addEventListener("click", () => {
-    Object.assign(homeState, { source: "all", search: "", artist: "all", album: "all", year: "all", genre: "all", instrument: "all" });
+    Object.assign(homeState, { source: "all", search: "", artist: "all", album: "all", year: "all", genre: "all", instrument: "all", rating: "all" });
     el("#filter-search").value = "";
     populateFilters();
     el("#filter-instrument").value = "all";
+    el("#filter-rating").value = "all";
     renderSourceCounts();
-    renderTrackList();
-    renderInspector();
+    onFilterChange();
   });
 
   el("#inspector-instrument-btn").addEventListener("click", e => {
@@ -1369,6 +1711,30 @@ export function mountHomeView(root, {
   });
   el("#inspector-edit-btn").addEventListener("click", () => { stopPreviewImmediate(); onOpenEditor(); });
   el("#inspector-queue-btn").addEventListener("click", () => addToQueue(homeState.selectedId));
+  const suggestRoomBtn = el("#inspector-suggest-room-btn");
+  const unsubRoomSuggest = subscribeActiveRoom(({ code, room }) => {
+    if (suggestRoomBtn && !closed) {
+      suggestRoomBtn.hidden = !(code && room);
+    }
+  });
+  suggestRoomBtn?.addEventListener("click", async () => {
+    const t = getSelectedTrack();
+    const { code } = getActiveRoomState();
+    const { user, profile } = getAccountState();
+    if (!t || !code || !user) return;
+    const { part, level } = ensureValidPartAndDiff(t);
+    suggestRoomBtn.disabled = true;
+    try {
+      await suggestRoomSong(code, user, profile, t, { instrument: part, difficulty: level });
+      const st = el("#inspector-status");
+      st.textContent = `Suggested "${t.title}" to room ${code}!`;
+      setTimeout(() => { if (!closed && st.isConnected && st.textContent.includes(code)) st.textContent = ""; }, 2600);
+    } catch (err) {
+      if (!closed) el("#inspector-status").textContent = err?.message || "Could not suggest song to room.";
+    } finally {
+      suggestRoomBtn.disabled = false;
+    }
+  });
   el("#inspector-play-btn").addEventListener("click", async () => {
     const t = getSelectedTrack();
     if (!t) return;
@@ -1559,6 +1925,8 @@ export function mountHomeView(root, {
     onPlayCustom({
       origin: "import",
       title: song.title,
+      artist: song.artist || "",
+      genre: song.genre || "",
       bpm: loaded.bpm,
       instrument,
       difficulty,
@@ -1849,6 +2217,7 @@ export function mountHomeView(root, {
       source: "server",
       packageName: docData.sourcePackage || "",
       parts: docData.parts || {},
+      difficulties: docData.difficulties || {},
       midiUrl: docData.midiUrl || "",
       coverArtUrl: docData.coverArtUrl || "",
       audioUrl: docData.audioUrl || "",
@@ -1882,12 +2251,17 @@ export function mountHomeView(root, {
       signOutBtn.hidden = false;
       adminControls.hidden = true;
     }
+    const sel = getSelectedTrack();
+    if (sel) renderAdminRatingsEditor(sel);
   }
 
   const unsubAuth = onAuthStateChanged(auth, async user => {
     currentUser = user || null;
     isAdminUser = user ? await checkIsAdmin(user) : false;
-    if (!closed) updateCatalogAuthUI();
+    if (!closed) {
+      updateCatalogAuthUI();
+      syncAdminDeleteVisibility();
+    }
   });
 
   el("#btn-catalog-signin").addEventListener("click", async () => {
@@ -1937,8 +2311,13 @@ export function mountHomeView(root, {
     const msg = el("#catalog-status-msg");
     const fd = new FormData(form);
     const parts = {};
+    const diffs = {};
     for (const part of ["lead", "bass", "drums", "keys"]) {
-      if (fd.get(`part_${part}`)) parts[part] = ["easy", "normal", "hard", "expert"];
+      if (fd.get(`part_${part}`)) {
+        parts[part] = ["easy", "normal", "hard", "expert"];
+        const rawDiff = fd.get(`diff_${part}`);
+        diffs[part] = part === "keys" ? null : (rawDiff ? Number(rawDiff) : null);
+      }
     }
     msg.textContent = "Saving song…";
     try {
@@ -1955,6 +2334,7 @@ export function mountHomeView(root, {
         audioUrl: fd.get("audioUrl"),
         previewUrl: fd.get("previewUrl"),
         parts,
+        difficulties: diffs,
       }, currentUser);
       form.reset();
       msg.textContent = "Song saved to database.";
@@ -1964,34 +2344,120 @@ export function mountHomeView(root, {
     }
   });
 
-  // Expose admin delete shortcut cleanly inside inspector status if needed
-  async function loadFirestoreCatalog() {
-    if (closed) return false;
+  function setScanPill(text, spinning = false) {
     const scanPill = el("#library-scan-pill");
-    if (scanPill) scanPill.textContent = "Loading catalog…";
-    try {
-      const dbSongs = await listCatalogSongs(1000);
-      if (closed) return true;
-      tracks = dbSongs.map(mapFirestoreSong);
-      populateFilters();
-      renderSourceCounts();
-      renderTrackList();
-      renderInspector();
-      if (scanPill) scanPill.textContent = "";
-      const msg = el("#catalog-status-msg");
-      if (msg && !msg.textContent) {
-        msg.textContent = `${tracks.length} song${tracks.length === 1 ? "" : "s"} loaded from Firestore.`;
+    if (!scanPill || closed) return;
+    if (!text) {
+      scanPill.innerHTML = "";
+      return;
+    }
+    scanPill.innerHTML = spinning
+      ? `<span class="wf-spinner wf-spinner-sm" aria-hidden="true"></span><span>${esc(text)}</span>`
+      : esc(text);
+  }
+
+  // Expose admin delete shortcut cleanly inside inspector status if needed
+  async function loadFirestoreCatalog({ useCache = false } = {}) {
+    if (closed) return false;
+    catalogAbort?.abort();
+    catalogAbort = new AbortController();
+    const { signal } = catalogAbort;
+
+    let hadCachedTracks = false;
+    if (useCache) {
+      const cached = await readCatalogCache();
+      if (closed || signal.aborted) return false;
+      if (cached && cached.length) {
+        hadCachedTracks = true;
+        tracks = cached;
+        isCatalogLoading = false;
+        isCatalogStreaming = true;
+        streamedLoadedCount = 0;
+        populateFilters();
+        renderSourceCounts();
+        renderTrackList({ ensureSelectedVisible: Boolean(homeState.selectedId) });
+        renderInspector();
+        setScanPill("Syncing catalog…", true);
       }
+    }
+
+    if (!hadCachedTracks) {
+      isCatalogLoading = tracks.length === 0;
+      isCatalogStreaming = true;
+      streamedLoadedCount = tracks.length;
+      setScanPill("Loading catalog…", true);
+      renderTrackList();
+    }
+
+    let firstBatchCommitted = false;
+    try {
+      await streamCatalogSongs({
+        firstBatchSize: CATALOG_PAGE_SIZE,
+        batchSize: 160,
+        maxResults: 2500,
+        signal,
+        onBatch: ({ batch, all, done }) => {
+          if (closed || signal.aborted) return;
+          streamedLoadedCount = all.length;
+
+          if (!hadCachedTracks) {
+            const mappedBatch = batch.map(mapFirestoreSong);
+            if (!firstBatchCommitted) {
+              firstBatchCommitted = true;
+              tracks = mappedBatch.sort((a, b) => String(a.title || "").localeCompare(String(b.title || "")));
+              isCatalogLoading = false;
+              isCatalogStreaming = !done;
+              populateFilters();
+              renderSourceCounts();
+              renderTrackList({ ensureSelectedVisible: Boolean(homeState.selectedId) });
+              renderInspector();
+            } else if (!done) {
+              // Keep currently displayed top rows stable while appending newly fetched tracks & updating counts.
+              tracks = [...tracks, ...mappedBatch];
+              populateFilters();
+              renderSourceCounts();
+              const loadingSub = el("#catalog-loading-sub");
+              if (loadingSub) loadingSub.textContent = `${streamedLoadedCount} tracks fetched…`;
+              updateSentinelUI(filteredTracks().length, el("#track-list")?.querySelectorAll(".track-row").length || 0);
+            }
+          }
+
+          if (done) {
+            const finalTracks = all
+              .map(mapFirestoreSong)
+              .sort((a, b) => String(a.title || "").localeCompare(String(b.title || "")));
+            tracks = finalTracks;
+            isCatalogLoading = false;
+            isCatalogStreaming = false;
+            void writeCatalogCache(finalTracks);
+            populateFilters();
+            renderSourceCounts();
+            renderTrackList({ ensureSelectedVisible: Boolean(homeState.selectedId) });
+            renderInspector();
+            setScanPill("");
+            const msg = el("#catalog-status-msg");
+            if (msg && (!msg.textContent || /loaded from Firestore\.$/.test(msg.textContent))) {
+              msg.textContent = `${tracks.length} song${tracks.length === 1 ? "" : "s"} loaded from Firestore.`;
+            }
+          } else {
+            setScanPill(`${hadCachedTracks ? "Syncing" : "Loading"} catalog… (${streamedLoadedCount})`, true);
+          }
+        },
+      });
       return true;
     } catch (err) {
+      if (signal.aborted) return false;
       console.warn("Firestore catalog unavailable:", err?.message || err);
-      if (scanPill) scanPill.textContent = "";
-      return false;
+      isCatalogLoading = false;
+      isCatalogStreaming = false;
+      setScanPill("");
+      renderTrackList();
+      return hadCachedTracks;
     }
   }
 
   async function initCatalog() {
-    const ok = await loadFirestoreCatalog();
+    const ok = await loadFirestoreCatalog({ useCache: true });
     if (closed) return;
     if (!ok) {
       void pollLibrary();
@@ -2234,6 +2700,18 @@ export function mountHomeView(root, {
     }
   });
 
+  const jumpTopBtn = el("#jump-to-top-btn");
+  const onWindowScroll = () => {
+    if (!closed && jumpTopBtn) jumpTopBtn.hidden = window.scrollY < 240;
+  };
+  if (jumpTopBtn) {
+    jumpTopBtn.addEventListener("click", () => {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+    window.addEventListener("scroll", onWindowScroll, { passive: true });
+    onWindowScroll();
+  }
+
   renderSourceCounts();
   renderQueue();
   renderPlaylists();
@@ -2245,12 +2723,16 @@ export function mountHomeView(root, {
 
   return () => {
     closed = true;
+    catalogAbort?.abort();
+    sentinelObserver?.disconnect();
     clearTimeout(refreshTimer);
     stopPreviewImmediate();
     unsubVolume();
     unsubAuth();
     unsubProfileSync();
+    unsubRoomSuggest();
     patchedAuthCheck();
+    window.removeEventListener("scroll", onWindowScroll);
     window.removeEventListener("webfest:open-highscores", openHsEventHandler);
     document.removeEventListener("click", docClickHandler);
     document.removeEventListener("keydown", rebindKeyHandler, true);

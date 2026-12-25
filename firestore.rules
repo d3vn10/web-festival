@@ -84,6 +84,19 @@ service cloud.firestore {
         (!('vocals' in parts) || (parts['vocals'] is list && parts['vocals'].size() <= 4 && (parts['vocals'].size() == 0 || parts['vocals'][0] is string)));
     }
 
+    function isValidSongDifficulties(data) {
+      return !('difficulties' in data) || (
+        data.difficulties is map &&
+        data.difficulties.keys().size() <= 5 &&
+        data.difficulties.keys().hasOnly(['lead', 'bass', 'drums', 'keys', 'vocals']) &&
+        (!('lead' in data.difficulties) || data.difficulties['lead'] == null || (data.difficulties['lead'] is int && data.difficulties['lead'] >= 1 && data.difficulties['lead'] <= 5)) &&
+        (!('bass' in data.difficulties) || data.difficulties['bass'] == null || (data.difficulties['bass'] is int && data.difficulties['bass'] >= 1 && data.difficulties['bass'] <= 5)) &&
+        (!('drums' in data.difficulties) || data.difficulties['drums'] == null || (data.difficulties['drums'] is int && data.difficulties['drums'] >= 1 && data.difficulties['drums'] <= 5)) &&
+        (!('keys' in data.difficulties) || data.difficulties['keys'] == null || (data.difficulties['keys'] is int && data.difficulties['keys'] >= 1 && data.difficulties['keys'] <= 5)) &&
+        (!('vocals' in data.difficulties) || data.difficulties['vocals'] == null || (data.difficulties['vocals'] is int && data.difficulties['vocals'] >= 1 && data.difficulties['vocals'] <= 5))
+      );
+    }
+
     // ---- Songs ----
     function isValidSongFields(data) {
       return data.keys().hasAll([
@@ -93,7 +106,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'songId', 'title', 'artist', 'album', 'genre', 'year',
-          'bpm', 'length', 'parts', 'midiUrl', 'coverArtUrl', 'audioUrl', 'previewUrl',
+          'bpm', 'length', 'parts', 'difficulties', 'midiUrl', 'coverArtUrl', 'audioUrl', 'previewUrl',
           'pans', 'vols', 'crowd', 'sourcePackage', 'visibility',
           'ownerId', 'createdAt', 'updatedAt'
         ]) &&
@@ -106,6 +119,7 @@ service cloud.firestore {
         data.bpm is number && data.bpm > 0 && data.bpm <= 1000 &&
         data.length is number && data.length >= 0 && data.length <= 7200 &&
         isValidParts(data.parts) &&
+        isValidSongDifficulties(data) &&
         isValidUrl(data.midiUrl) &&
         isValidOptionalUrl(data, 'coverArtUrl') &&
         isValidOptionalUrl(data, 'audioUrl') &&
@@ -257,26 +271,33 @@ service cloud.firestore {
         data.updatedAt == request.time;
     }
 
-    // ---- Multiplayer Rooms (max 4 players) ----
+    // ---- Multiplayer Rooms (max 4 players, pure Firestore sync) ----
     function isValidRoomFields(data, code) {
-      return data.keys().hasAll(['code', 'hostId', 'status', 'memberIds', 'players', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasAll(['code', 'hostId', 'status', 'phaseSeq', 'memberIds', 'players', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
-          'code', 'hostId', 'status', 'memberIds', 'players',
-          'selectedSongId', 'selectedSongTitle', 'selectedInstrument', 'selectedDifficulty',
+          'code', 'hostId', 'status', 'phaseSeq', 'memberIds', 'players',
+          'selectedSongId', 'selectedSongTitle', 'selectedSongArtist', 'selectedSongCoverUrl',
+          'selectedInstrument', 'selectedDifficulty', 'roundId', 'roundStartAt', 'transitionDeadline',
           'createdAt', 'updatedAt'
         ]) &&
         data.code == code &&
         isValidRoomCode(data.code) &&
         isValidId(data.hostId) &&
-        data.status in ['waiting', 'playing'] &&
+        data.status in ['waiting', 'countdown', 'playing', 'results'] &&
+        data.phaseSeq is int && data.phaseSeq >= 1 && data.phaseSeq <= 1000000 &&
         data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 4 &&
         data.memberIds[0] is string &&
         data.players is map && data.players.keys().size() >= 1 && data.players.keys().size() <= 4 &&
         data.hostId in data.memberIds &&
         (!('selectedSongId' in data) || data.selectedSongId == '' || isValidId(data.selectedSongId)) &&
         (!('selectedSongTitle' in data) || (data.selectedSongTitle is string && data.selectedSongTitle.size() <= 240)) &&
+        (!('selectedSongArtist' in data) || (data.selectedSongArtist is string && data.selectedSongArtist.size() <= 240)) &&
+        isValidOptionalUrl(data, 'selectedSongCoverUrl') &&
         (!('selectedInstrument' in data) || data.selectedInstrument in ['lead', 'bass', 'drums', 'keys', 'vocals']) &&
         (!('selectedDifficulty' in data) || data.selectedDifficulty in ['easy', 'normal', 'hard', 'expert']) &&
+        (!('roundId' in data) || data.roundId == '' || isValidId(data.roundId)) &&
+        (!('roundStartAt' in data) || (data.roundStartAt is int && data.roundStartAt >= 0 && data.roundStartAt <= 9999999999999)) &&
+        (!('transitionDeadline' in data) || (data.transitionDeadline is int && data.transitionDeadline >= 0 && data.transitionDeadline <= 9999999999999)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -284,25 +305,111 @@ service cloud.firestore {
     function isValidRoomPlayerSelf(data) {
       return (request.auth.uid in data.players) &&
         data.players[request.auth.uid] is map &&
-        data.players[request.auth.uid].keys().hasAll(['name', 'avatarUrl', 'ready']) &&
-        data.players[request.auth.uid].keys().hasOnly(['name', 'avatarUrl', 'ready']) &&
+        data.players[request.auth.uid].keys().hasAll([
+          'name', 'avatarUrl', 'ready', 'readySeq', 'instrument', 'difficulty',
+          'score', 'accuracy', 'streak', 'bestStreak', 'finished', 'scoreRoundId'
+        ]) &&
+        data.players[request.auth.uid].keys().hasOnly([
+          'name', 'avatarUrl', 'ready', 'readySeq', 'instrument', 'difficulty',
+          'score', 'accuracy', 'streak', 'bestStreak', 'finished', 'scoreRoundId'
+        ]) &&
         data.players[request.auth.uid].name is string &&
         data.players[request.auth.uid].name.size() >= 1 &&
         data.players[request.auth.uid].name.size() <= 32 &&
         isValidAvatar(data.players[request.auth.uid].avatarUrl) &&
-        data.players[request.auth.uid].ready is bool;
+        data.players[request.auth.uid].ready is bool &&
+        data.players[request.auth.uid].readySeq is int &&
+        data.players[request.auth.uid].readySeq >= 0 &&
+        data.players[request.auth.uid].readySeq <= 1000000 &&
+        data.players[request.auth.uid].instrument in ['lead', 'bass', 'drums', 'keys', 'vocals'] &&
+        data.players[request.auth.uid].difficulty in ['easy', 'normal', 'hard', 'expert'] &&
+        data.players[request.auth.uid].score is int &&
+        data.players[request.auth.uid].score >= 0 &&
+        data.players[request.auth.uid].score <= 10000000 &&
+        data.players[request.auth.uid].accuracy is number &&
+        data.players[request.auth.uid].accuracy >= 0 &&
+        data.players[request.auth.uid].accuracy <= 1 &&
+        data.players[request.auth.uid].streak is int &&
+        data.players[request.auth.uid].streak >= 0 &&
+        data.players[request.auth.uid].streak <= 100000 &&
+        data.players[request.auth.uid].bestStreak is int &&
+        data.players[request.auth.uid].bestStreak >= 0 &&
+        data.players[request.auth.uid].bestStreak <= 100000 &&
+        data.players[request.auth.uid].finished is bool &&
+        data.players[request.auth.uid].scoreRoundId is string &&
+        data.players[request.auth.uid].scoreRoundId.size() <= 128 &&
+        (data.players[request.auth.uid].scoreRoundId == '' || isValidId(data.players[request.auth.uid].scoreRoundId));
     }
 
     function isValidRoomCreate(data, code) {
       return isValidRoomFields(data, code) &&
         data.hostId == request.auth.uid &&
         data.status == 'waiting' &&
+        data.phaseSeq == 1 &&
         data.memberIds.size() == 1 &&
         data.memberIds[0] == request.auth.uid &&
         data.players.keys().hasOnly([request.auth.uid]) &&
         isValidRoomPlayerSelf(data) &&
         data.createdAt == request.time &&
         data.updatedAt == request.time;
+    }
+
+    function isValidRoomSuggestionFields(data, suggestionId) {
+      return data.keys().hasAll([
+          'suggestionId', 'songId', 'title', 'artist', 'suggestedBy', 'suggestedByName',
+          'suggestedByAvatar', 'preferredInstrument', 'preferredDifficulty',
+          'status', 'order', 'upvoterIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'suggestionId', 'songId', 'title', 'artist', 'coverArtUrl',
+          'suggestedBy', 'suggestedByName', 'suggestedByAvatar',
+          'preferredInstrument', 'preferredDifficulty', 'status', 'order',
+          'upvoterIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.suggestionId == suggestionId &&
+        isValidId(data.suggestionId) &&
+        isValidId(data.songId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.artist is string && data.artist.size() <= 240 &&
+        isValidOptionalUrl(data, 'coverArtUrl') &&
+        isValidId(data.suggestedBy) &&
+        data.suggestedByName is string && data.suggestedByName.size() >= 1 && data.suggestedByName.size() <= 32 &&
+        isValidAvatar(data.suggestedByAvatar) &&
+        data.preferredInstrument in ['lead', 'bass', 'drums', 'keys', 'vocals'] &&
+        data.preferredDifficulty in ['easy', 'normal', 'hard', 'expert'] &&
+        data.status in ['queued', 'playing', 'played'] &&
+        data.order is int && data.order >= 0 && data.order <= 9999999999999 &&
+        data.upvoterIds is list && data.upvoterIds.size() <= 4 &&
+        (data.upvoterIds.size() == 0 || data.upvoterIds[0] is string) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoomSuggestionCreate(data, suggestionId) {
+      return isValidRoomSuggestionFields(data, suggestionId) &&
+        data.suggestedBy == request.auth.uid &&
+        data.status == 'queued' &&
+        data.upvoterIds.size() <= 1 &&
+        (data.upvoterIds.size() == 0 || data.upvoterIds[0] == request.auth.uid) &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidRoomSuggestionUpdate(data, suggestionId) {
+      return isValidRoomSuggestionFields(data, suggestionId) &&
+        data.suggestionId == existing().suggestionId &&
+        data.songId == existing().songId &&
+        data.suggestedBy == existing().suggestedBy &&
+        data.createdAt == existing().createdAt &&
+        data.updatedAt == request.time;
+    }
+
+    function isRoomMember(code) {
+      return request.auth.uid in get(/databases/$(database)/documents/rooms/$(code)).data.memberIds;
+    }
+
+    function isRoomHost(code) {
+      return get(/databases/$(database)/documents/rooms/$(code)).data.hostId == request.auth.uid;
     }
 
     // ---- Collection Match Blocks ----
@@ -314,7 +421,7 @@ service cloud.firestore {
       allow update: if isAdmin() && isValidId(songId) && isValidSongUpdate(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'songId', 'title', 'artist', 'album', 'genre', 'year',
-          'bpm', 'length', 'parts', 'midiUrl', 'coverArtUrl', 'audioUrl', 'previewUrl',
+          'bpm', 'length', 'parts', 'difficulties', 'midiUrl', 'coverArtUrl', 'audioUrl', 'previewUrl',
           'pans', 'vols', 'crowd', 'sourcePackage', 'visibility', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(songId);
@@ -408,49 +515,93 @@ service cloud.firestore {
         isValidRoomFields(incoming(), code) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          // Action: Join room (caller not yet in memberIds, room waiting, <=4 members)
+          isAdmin() ||
+          // Action: Join room (caller not yet in memberIds, room open, <=4 members)
           (!(request.auth.uid in existing().memberIds) &&
-            existing().status == 'waiting' &&
+            existing().status in ['waiting', 'countdown', 'results'] &&
             existing().memberIds.size() < 4 &&
             incoming().hostId == existing().hostId &&
             incoming().status == existing().status &&
+            incoming().phaseSeq == existing().phaseSeq &&
             incoming().memberIds.size() == existing().memberIds.size() + 1 &&
             incoming().memberIds.hasAll(existing().memberIds) &&
             request.auth.uid in incoming().memberIds &&
             incoming().players.diff(existing().players).affectedKeys().hasOnly([request.auth.uid]) &&
             isValidRoomPlayerSelf(incoming()) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'players', 'updatedAt'])) ||
-          // Action: Update own player entry (ready state, display name, avatar)
+          // Action: Member updates own player entry (ready, part, live score/streak, finish)
           ((request.auth.uid in existing().memberIds) &&
             incoming().hostId == existing().hostId &&
             incoming().memberIds == existing().memberIds &&
             incoming().status == existing().status &&
+            incoming().phaseSeq == existing().phaseSeq &&
             incoming().players.diff(existing().players).affectedKeys().hasOnly([request.auth.uid]) &&
             isValidRoomPlayerSelf(incoming()) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['players', 'updatedAt'])) ||
-          // Action: Leave room (remove self from memberIds & players)
+          // Action: Member leaves room (non-host removes self from memberIds & players)
           ((request.auth.uid in existing().memberIds) &&
             request.auth.uid != existing().hostId &&
             incoming().hostId == existing().hostId &&
             incoming().status == existing().status &&
+            incoming().phaseSeq == existing().phaseSeq &&
             !(request.auth.uid in incoming().memberIds) &&
             incoming().memberIds.size() == existing().memberIds.size() - 1 &&
             existing().memberIds.hasAll(incoming().memberIds) &&
             incoming().players.diff(existing().players).affectedKeys().hasOnly([request.auth.uid]) &&
             !(request.auth.uid in incoming().players) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'players', 'updatedAt'])) ||
-          // Action: Host selects song / updates status
+          // Action: Host controls active song, transition countdown, and round launch
           (request.auth.uid == existing().hostId &&
             incoming().hostId == existing().hostId &&
             incoming().memberIds == existing().memberIds &&
             incoming().players == existing().players &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'selectedSongId', 'selectedSongTitle',
-              'selectedInstrument', 'selectedDifficulty', 'updatedAt'
+              'status', 'phaseSeq', 'selectedSongId', 'selectedSongTitle', 'selectedSongArtist',
+              'selectedSongCoverUrl', 'selectedInstrument', 'selectedDifficulty',
+              'roundId', 'roundStartAt', 'transitionDeadline', 'updatedAt'
+            ])) ||
+          // Action: 30s countdown auto-start fallback by any room member once transitionDeadline elapses
+          ((request.auth.uid in existing().memberIds) &&
+            existing().status == 'countdown' &&
+            existing().transitionDeadline > 0 &&
+            request.time.toMillis() >= existing().transitionDeadline - 1000 &&
+            incoming().hostId == existing().hostId &&
+            incoming().memberIds == existing().memberIds &&
+            incoming().players == existing().players &&
+            incoming().status == 'playing' &&
+            incoming().phaseSeq == existing().phaseSeq + 1 &&
+            incoming().transitionDeadline == 0 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'phaseSeq', 'roundId', 'roundStartAt', 'transitionDeadline', 'updatedAt'
             ]))
         );
 
-      allow delete: if isVerified() && isValidRoomCode(code) && existing().hostId == request.auth.uid;
+      allow delete: if isVerified() && isValidRoomCode(code) && (existing().hostId == request.auth.uid || isAdmin());
+
+      match /suggestions/{suggestionId} {
+        allow get: if isSignedIn() && isValidRoomCode(code) && isValidId(suggestionId) && isRoomMember(code);
+        allow list: if isSignedIn() && isValidRoomCode(code) &&
+          request.auth.uid in get(/databases/$(database)/documents/rooms/$(code)).data.memberIds;
+
+        allow create: if isVerified() &&
+          isValidRoomCode(code) && isValidId(suggestionId) &&
+          isValidRoomSuggestionCreate(incoming(), suggestionId) &&
+          isRoomMember(code) &&
+          exists(/databases/$(database)/documents/songs/$(incoming().songId));
+
+        allow update: if isVerified() &&
+          isValidRoomCode(code) && isValidId(suggestionId) &&
+          isValidRoomSuggestionUpdate(incoming(), suggestionId) && (
+            isAdmin() ||
+            (isRoomHost(code) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'order', 'updatedAt'])) ||
+            (isRoomMember(code) && incoming().diff(existing()).affectedKeys().hasOnly(['upvoterIds', 'updatedAt']))
+          );
+
+        allow delete: if isVerified() && isValidRoomCode(code) && isValidId(suggestionId) && (
+          isAdmin() ||
+          (isRoomMember(code) && (existing().suggestedBy == request.auth.uid || isRoomHost(code)))
+        );
+      }
     }
 
     match /admins/{userId} {

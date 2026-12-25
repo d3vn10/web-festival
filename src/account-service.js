@@ -541,17 +541,204 @@ export async function fetchUserTopScores(userId, maxResults = 100) {
   }
 }
 
-// ----- Multiplayer Rooms (Firestore) -----
+// ----- Multiplayer Rooms & Suggestions (Pure Firestore Sync) -----
+export const ROOM_TRANSITION_MS = 30000;
+const ROUND_START_BUFFER_MS = 4500;
+
 function generateRoomCode() {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const bytes = crypto.getRandomValues(new Uint8Array(6));
   return Array.from(bytes, b => alphabet[b % alphabet.length]).join("");
 }
 
+function generateShortId(prefix = "id") {
+  const bytes = crypto.getRandomValues(new Uint8Array(4));
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return `${prefix}_${Date.now()}_${hex}`.slice(0, 128);
+}
+
+function clampInt(val, min, max, fallback = 0) {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizePart(val, fallback = "lead") {
+  const clean = String(val || "").toLowerCase().trim();
+  return ALLOWED_PARTS.includes(clean) ? clean : fallback;
+}
+
+function sanitizeLevel(val, fallback = "normal") {
+  const clean = String(val || "").toLowerCase().trim();
+  return ALLOWED_LEVELS.includes(clean) ? clean : fallback;
+}
+
+function buildRoomPlayerEntry(user, profile, existing = {}, overrides = {}) {
+  const name = sanitizeDisplayName(overrides.name ?? existing.name ?? getEffectiveDisplayName(user, profile));
+  const avatarUrl = sanitizeAvatarUrl(overrides.avatarUrl ?? existing.avatarUrl ?? getEffectiveAvatarUrl(user, profile));
+  const ready = Boolean(overrides.ready ?? existing.ready ?? false);
+  const readySeq = clampInt(overrides.readySeq ?? existing.readySeq ?? 0, 0, 1000000, 0);
+  const instrument = sanitizePart(overrides.instrument ?? existing.instrument, "lead");
+  const difficulty = sanitizeLevel(overrides.difficulty ?? existing.difficulty, "normal");
+  const score = clampInt(overrides.score ?? existing.score ?? 0, 0, 10000000, 0);
+  const accRaw = Number(overrides.accuracy ?? existing.accuracy ?? 1);
+  const accuracy = Number.isFinite(accRaw) ? Math.max(0, Math.min(1, accRaw)) : 1;
+  const streak = clampInt(overrides.streak ?? existing.streak ?? 0, 0, 100000, 0);
+  const bestStreak = clampInt(overrides.bestStreak ?? existing.bestStreak ?? 0, 0, 100000, 0);
+  const finished = Boolean(overrides.finished ?? existing.finished ?? false);
+  const rawRound = String(overrides.scoreRoundId ?? existing.scoreRoundId ?? "").trim().slice(0, 128);
+  const scoreRoundId = rawRound && ID_PATTERN.test(rawRound) ? rawRound : "";
+
+  return {
+    name,
+    avatarUrl,
+    ready,
+    readySeq,
+    instrument,
+    difficulty,
+    score,
+    accuracy,
+    streak,
+    bestStreak,
+    finished,
+    scoreRoundId,
+  };
+}
+
+export function isPlayerReadyForPhase(player, room) {
+  if (!player || !room) return false;
+  return Boolean(player.ready) && Number(player.readySeq || 0) === Number(room.phaseSeq || 1);
+}
+
+// Singleton active room session shared across header lobby, home catalog, and gameplay.
+const roomSession = {
+  code: "",
+  room: null,
+  suggestions: [],
+  clockOffsetMs: 0,
+  error: "",
+};
+const roomSessionListeners = new Set();
+let activeRoomUnsub = null;
+let activeSuggestionsUnsub = null;
+let lastSyncWriteSentAt = 0;
+
+function emitRoomSession() {
+  const snap = getActiveRoomState();
+  for (const fn of roomSessionListeners) {
+    try { fn(snap); } catch { /* ignore subscriber error */ }
+  }
+}
+
+export function getActiveRoomState() {
+  return {
+    code: roomSession.code,
+    room: roomSession.room,
+    suggestions: roomSession.suggestions,
+    clockOffsetMs: roomSession.clockOffsetMs,
+    error: roomSession.error,
+  };
+}
+
+export function getRoomServerNow() {
+  return Date.now() + (roomSession.clockOffsetMs || 0);
+}
+
+export function subscribeActiveRoom(fn) {
+  roomSessionListeners.add(fn);
+  fn(getActiveRoomState());
+  return () => roomSessionListeners.delete(fn);
+}
+
+export function leaveRoomSession() {
+  if (activeRoomUnsub) {
+    activeRoomUnsub();
+    activeRoomUnsub = null;
+  }
+  if (activeSuggestionsUnsub) {
+    activeSuggestionsUnsub();
+    activeSuggestionsUnsub = null;
+  }
+  roomSession.code = "";
+  roomSession.room = null;
+  roomSession.suggestions = [];
+  roomSession.error = "";
+  emitRoomSession();
+}
+
+export function enterRoomSession(code) {
+  const cleanCode = String(code || "").trim().toUpperCase();
+  if (!ROOM_CODE_PATTERN.test(cleanCode)) return;
+  if (roomSession.code === cleanCode && activeRoomUnsub) return;
+
+  leaveRoomSession();
+  roomSession.code = cleanCode;
+  roomSession.error = "";
+  emitRoomSession();
+
+  const roomRef = doc(db, ROOMS_COLLECTION, cleanCode);
+  activeRoomUnsub = onSnapshot(
+    roomRef,
+    snap => {
+      if (roomSession.code !== cleanCode) return;
+      if (!snap.exists()) {
+        leaveRoomSession();
+        roomSession.error = "This room has been closed.";
+        emitRoomSession();
+        return;
+      }
+      const data = snap.data();
+      if (!snap.metadata.hasPendingWrites && data?.updatedAt?.toMillis && lastSyncWriteSentAt > 0) {
+        const rttMid = (lastSyncWriteSentAt + Date.now()) / 2;
+        if (Date.now() - lastSyncWriteSentAt < 10000) {
+          roomSession.clockOffsetMs = data.updatedAt.toMillis() - rttMid;
+        }
+        lastSyncWriteSentAt = 0;
+      }
+      roomSession.room = data;
+      roomSession.error = "";
+      emitRoomSession();
+    },
+    err => {
+      if (roomSession.code !== cleanCode) return;
+      roomSession.error = err?.message || "Lost connection to room.";
+      emitRoomSession();
+    }
+  );
+
+  const suggestionsCol = collection(db, ROOMS_COLLECTION, cleanCode, "suggestions");
+  activeSuggestionsUnsub = onSnapshot(
+    query(suggestionsCol, limit(100)),
+    snap => {
+      if (roomSession.code !== cleanCode) return;
+      const items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      const rankStatus = s => (s === "playing" ? 0 : s === "queued" ? 1 : 2);
+      items.sort((a, b) => {
+        const sr = rankStatus(a.status) - rankStatus(b.status);
+        if (sr !== 0) return sr;
+        const votesA = Array.isArray(a.upvoterIds) ? a.upvoterIds.length : 0;
+        const votesB = Array.isArray(b.upvoterIds) ? b.upvoterIds.length : 0;
+        if (a.status === "queued" && votesB !== votesA) return votesB - votesA;
+        return (Number(a.order) || 0) - (Number(b.order) || 0);
+      });
+      roomSession.suggestions = items;
+      emitRoomSession();
+    },
+    err => {
+      console.warn("Room suggestions listener error:", err?.message || err);
+    }
+  );
+}
+
+// Clear room session cleanly if the user logs out.
+subscribeAccount(({ user }) => {
+  if (!user && roomSession.code) {
+    leaveRoomSession();
+  }
+});
+
 export async function createRoom(user, profile) {
   if (!user?.uid) throw new Error("Sign in with Google to create a room.");
-  const name = getEffectiveDisplayName(user, profile);
-  const avatarUrl = getEffectiveAvatarUrl(user, profile);
 
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = generateRoomCode();
@@ -559,17 +746,29 @@ export async function createRoom(user, profile) {
     const existing = await getDoc(ref);
     if (existing.exists()) continue;
     try {
+      lastSyncWriteSentAt = Date.now();
       await setDoc(ref, {
         code,
         hostId: user.uid,
         status: "waiting",
+        phaseSeq: 1,
         memberIds: [user.uid],
         players: {
-          [user.uid]: { name, avatarUrl, ready: false },
+          [user.uid]: buildRoomPlayerEntry(user, profile, {}, { ready: false, readySeq: 0 }),
         },
+        selectedSongId: "",
+        selectedSongTitle: "",
+        selectedSongArtist: "",
+        selectedSongCoverUrl: "",
+        selectedInstrument: "lead",
+        selectedDifficulty: "normal",
+        roundId: "",
+        roundStartAt: 0,
+        transitionDeadline: 0,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      enterRoomSession(code);
       return code;
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `${ROOMS_COLLECTION}/${code}`);
@@ -594,32 +793,328 @@ export async function joinRoom(rawCode, user, profile) {
   if (!snap.exists()) throw new Error(`Room "${code}" was not found.`);
   const data = snap.data();
   const memberIds = Array.isArray(data.memberIds) ? data.memberIds : [];
-  if (memberIds.includes(user.uid)) return code;
-  if (data.status !== "waiting") throw new Error("That room is already in a song.");
+  if (memberIds.includes(user.uid)) {
+    enterRoomSession(code);
+    return code;
+  }
+  if (data.status === "playing") throw new Error("That room is currently playing a song. Join when the track finishes.");
   if (memberIds.length >= 4) throw new Error("That room is full (4/4 players).");
 
-  const name = getEffectiveDisplayName(user, profile);
-  const avatarUrl = getEffectiveAvatarUrl(user, profile);
   try {
+    lastSyncWriteSentAt = Date.now();
     await updateDoc(ref, {
       memberIds: [...memberIds, user.uid],
-      [`players.${user.uid}`]: { name, avatarUrl, ready: false },
+      [`players.${user.uid}`]: buildRoomPlayerEntry(user, profile, {}, {
+        ready: false,
+        readySeq: 0,
+        instrument: data.selectedInstrument || "lead",
+        difficulty: data.selectedDifficulty || "normal",
+      }),
       updatedAt: serverTimestamp(),
     });
+    enterRoomSession(code);
     return code;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
-export async function setRoomReady(code, user, profile, ready) {
+export async function setRoomReady(code, user, profile, ready, overrides = {}) {
   if (!user?.uid || !ROOM_CODE_PATTERN.test(code || "")) return;
   const ref = doc(db, ROOMS_COLLECTION, code);
-  const name = getEffectiveDisplayName(user, profile);
-  const avatarUrl = getEffectiveAvatarUrl(user, profile);
+  const room = roomSession.code === code && roomSession.room
+    ? roomSession.room
+    : (await getDoc(ref)).data();
+  if (!room) return;
+  const phaseSeq = Number(room.phaseSeq || 1);
+  const existing = room.players?.[user.uid] || {};
+  const entry = buildRoomPlayerEntry(user, profile, existing, {
+    ...overrides,
+    ready: Boolean(ready),
+    readySeq: ready ? phaseSeq : 0,
+  });
+  try {
+    lastSyncWriteSentAt = Date.now();
+    await updateDoc(ref, {
+      [`players.${user.uid}`]: entry,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `${ROOMS_COLLECTION}/${code}`);
+  }
+}
+
+export async function setRoomMemberPart(code, user, profile, { instrument, difficulty }) {
+  if (!user?.uid || !ROOM_CODE_PATTERN.test(code || "")) return;
+  const ref = doc(db, ROOMS_COLLECTION, code);
+  const room = roomSession.code === code ? roomSession.room : null;
+  const existing = room?.players?.[user.uid] || {};
+  const entry = buildRoomPlayerEntry(user, profile, existing, {
+    instrument: instrument ?? existing.instrument,
+    difficulty: difficulty ?? existing.difficulty,
+  });
   try {
     await updateDoc(ref, {
-      [`players.${user.uid}`]: { name, avatarUrl, ready: Boolean(ready) },
+      [`players.${user.uid}`]: entry,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `${ROOMS_COLLECTION}/${code}`);
+  }
+}
+
+export async function updateRoomLiveStats(code, user, profile, stats) {
+  if (!user?.uid || !ROOM_CODE_PATTERN.test(code || "")) return;
+  const room = roomSession.code === code ? roomSession.room : null;
+  if (!room || !Array.isArray(room.memberIds) || !room.memberIds.includes(user.uid)) return;
+  const existing = room.players?.[user.uid] || {};
+  const entry = buildRoomPlayerEntry(user, profile, existing, {
+    instrument: stats.instrument ?? existing.instrument,
+    difficulty: stats.difficulty ?? existing.difficulty,
+    score: stats.score,
+    accuracy: stats.accuracy,
+    streak: stats.streak,
+    bestStreak: stats.bestStreak,
+    finished: Boolean(stats.finished),
+    scoreRoundId: stats.roundId || room.roundId || "",
+  });
+  try {
+    await updateDoc(doc(db, ROOMS_COLLECTION, code), {
+      [`players.${user.uid}`]: entry,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore benign phase-change conflicts when round transitions concurrently.
+  }
+}
+
+export async function suggestRoomSong(code, user, profile, track, { instrument = "lead", difficulty = "normal" } = {}) {
+  if (!user?.uid) throw new Error("Sign in with Google to suggest a song.");
+  if (!ROOM_CODE_PATTERN.test(code || "")) throw new Error("Join a multiplayer room first.");
+  const songId = String(track?.docId || (track?.midiUrl ? track?.songId : "") || "").trim();
+  if (!songId || !ID_PATTERN.test(songId)) {
+    throw new Error("Only songs from the Firestore database catalog can be suggested.");
+  }
+
+  const suggestionId = generateShortId("sug");
+  const ref = doc(db, ROOMS_COLLECTION, code, "suggestions", suggestionId);
+  const name = getEffectiveDisplayName(user, profile);
+  const avatarUrl = getEffectiveAvatarUrl(user, profile);
+  const availParts = track?.parts ? Object.keys(track.parts).filter(p => ALLOWED_PARTS.includes(p)) : [];
+  const cleanPart = availParts.length && !availParts.includes(instrument) ? availParts[0] : sanitizePart(instrument, "lead");
+  const availLevels = track?.parts?.[cleanPart] || [];
+  const cleanDiff = availLevels.length && !availLevels.includes(difficulty)
+    ? (availLevels.includes("normal") ? "normal" : availLevels[0])
+    : sanitizeLevel(difficulty, "normal");
+  const coverArtUrl = track?.artUrl || track?.coverArtUrl || "";
+  const safeCover = coverArtUrl && URL_PATTERN.test(coverArtUrl) ? coverArtUrl.slice(0, 1024) : "";
+
+  try {
+    await setDoc(ref, {
+      suggestionId,
+      songId,
+      title: String(track.title || songId).trim().slice(0, 240) || songId,
+      artist: String(track.artist || "").trim().slice(0, 240),
+      coverArtUrl: safeCover,
+      suggestedBy: user.uid,
+      suggestedByName: name,
+      suggestedByAvatar: avatarUrl,
+      preferredInstrument: cleanPart,
+      preferredDifficulty: cleanDiff,
+      status: "queued",
+      order: Date.now(),
+      upvoterIds: [user.uid],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return suggestionId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, ref.path);
+  }
+}
+
+export async function toggleRoomSuggestionUpvote(code, user, suggestion) {
+  if (!user?.uid || !ROOM_CODE_PATTERN.test(code || "") || !suggestion?.suggestionId) return;
+  const ref = doc(db, ROOMS_COLLECTION, code, "suggestions", suggestion.suggestionId);
+  const current = Array.isArray(suggestion.upvoterIds) ? suggestion.upvoterIds.filter(id => typeof id === "string") : [];
+  const has = current.includes(user.uid);
+  const next = has ? current.filter(id => id !== user.uid) : [...current, user.uid].slice(0, 4);
+  try {
+    await updateDoc(ref, {
+      upvoterIds: next,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, ref.path);
+  }
+}
+
+export async function removeRoomSuggestion(code, suggestionId) {
+  if (!ROOM_CODE_PATTERN.test(code || "") || !ID_PATTERN.test(suggestionId || "")) return;
+  const ref = doc(db, ROOMS_COLLECTION, code, "suggestions", suggestionId);
+  try {
+    await deleteDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, ref.path);
+  }
+}
+
+export async function hostPrepareRoomCountdown(code, room, songMeta, { instrument = "lead", difficulty = "normal", deadlineMs = ROOM_TRANSITION_MS, suggestionId = "" } = {}) {
+  if (!ROOM_CODE_PATTERN.test(code || "") || !room) return;
+  const songId = String(songMeta?.docId || songMeta?.songId || "").trim();
+  if (!songId || !ID_PATTERN.test(songId)) throw new Error("Choose a database catalog song first.");
+
+  const cover = String(songMeta.artUrl || songMeta.coverArtUrl || "").trim().slice(0, 1024);
+  const safeCover = cover && URL_PATTERN.test(cover) ? cover : "";
+  const nextPhase = clampInt((room.phaseSeq || 1) + 1, 1, 1000000, 2);
+  const deadline = deadlineMs > 0 ? Math.round(getRoomServerNow() + deadlineMs) : 0;
+
+  try {
+    lastSyncWriteSentAt = Date.now();
+    await updateDoc(doc(db, ROOMS_COLLECTION, code), {
+      status: deadline > 0 ? "countdown" : "waiting",
+      phaseSeq: nextPhase,
+      selectedSongId: songId,
+      selectedSongTitle: String(songMeta.title || songId).trim().slice(0, 240),
+      selectedSongArtist: String(songMeta.artist || "").trim().slice(0, 240),
+      selectedSongCoverUrl: safeCover,
+      selectedInstrument: sanitizePart(instrument, "lead"),
+      selectedDifficulty: sanitizeLevel(difficulty, "normal"),
+      roundId: "",
+      roundStartAt: 0,
+      transitionDeadline: deadline,
+      updatedAt: serverTimestamp(),
+    });
+    if (suggestionId) {
+      await updateDoc(doc(db, ROOMS_COLLECTION, code, "suggestions", suggestionId), {
+        order: 0,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `${ROOMS_COLLECTION}/${code}`);
+  }
+}
+
+export async function launchRoomRound(code, room, { forceFallback = false, suggestionId = "" } = {}) {
+  if (!ROOM_CODE_PATTERN.test(code || "") || !room?.selectedSongId) return null;
+  const nextPhase = clampInt((room.phaseSeq || 1) + 1, 1, 1000000, 2);
+  const roundId = generateShortId("rnd");
+  const roundStartAt = Math.round(getRoomServerNow() + ROUND_START_BUFFER_MS);
+
+  const payload = {
+    status: "playing",
+    phaseSeq: nextPhase,
+    roundId,
+    roundStartAt,
+    transitionDeadline: 0,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    lastSyncWriteSentAt = Date.now();
+    await updateDoc(doc(db, ROOMS_COLLECTION, code), payload);
+
+    // Best-effort mark active suggestion playing and previously playing suggestions played (host only).
+    if (!forceFallback) {
+      const suggestions = roomSession.code === code ? roomSession.suggestions : [];
+      for (const s of suggestions) {
+        if (s.status === "playing") {
+          await updateDoc(doc(db, ROOMS_COLLECTION, code, "suggestions", s.suggestionId), {
+            status: "played",
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+      }
+      const targetSug = suggestionId
+        ? suggestions.find(s => s.suggestionId === suggestionId)
+        : suggestions.find(s => s.status === "queued" && s.songId === room.selectedSongId);
+      if (targetSug) {
+        await updateDoc(doc(db, ROOMS_COLLECTION, code, "suggestions", targetSug.suggestionId), {
+          status: "playing",
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+    return roundId;
+  } catch (error) {
+    if (!forceFallback) handleFirestoreError(error, OperationType.UPDATE, `${ROOMS_COLLECTION}/${code}`);
+    return null;
+  }
+}
+
+export async function hostLaunchSongNow(code, room, songMeta, { instrument = "lead", difficulty = "normal", suggestionId = "" } = {}) {
+  if (!ROOM_CODE_PATTERN.test(code || "") || !room) return null;
+  const songId = String(songMeta?.docId || songMeta?.songId || room.selectedSongId || "").trim();
+  if (!songId || !ID_PATTERN.test(songId)) throw new Error("Choose a database catalog song first.");
+
+  const cover = String(songMeta?.artUrl || songMeta?.coverArtUrl || room.selectedSongCoverUrl || "").trim().slice(0, 1024);
+  const safeCover = cover && URL_PATTERN.test(cover) ? cover : "";
+  const nextPhase = clampInt((room.phaseSeq || 1) + 1, 1, 1000000, 2);
+  const roundId = generateShortId("rnd");
+  const roundStartAt = Math.round(getRoomServerNow() + ROUND_START_BUFFER_MS);
+
+  try {
+    lastSyncWriteSentAt = Date.now();
+    await updateDoc(doc(db, ROOMS_COLLECTION, code), {
+      status: "playing",
+      phaseSeq: nextPhase,
+      selectedSongId: songId,
+      selectedSongTitle: String(songMeta?.title || room.selectedSongTitle || songId).trim().slice(0, 240),
+      selectedSongArtist: String(songMeta?.artist ?? room.selectedSongArtist ?? "").trim().slice(0, 240),
+      selectedSongCoverUrl: safeCover,
+      selectedInstrument: sanitizePart(instrument, room.selectedInstrument || "lead"),
+      selectedDifficulty: sanitizeLevel(difficulty, room.selectedDifficulty || "normal"),
+      roundId,
+      roundStartAt,
+      transitionDeadline: 0,
+      updatedAt: serverTimestamp(),
+    });
+
+    const suggestions = roomSession.code === code ? roomSession.suggestions : [];
+    for (const s of suggestions) {
+      if (s.status === "playing") {
+        await updateDoc(doc(db, ROOMS_COLLECTION, code, "suggestions", s.suggestionId), {
+          status: "played",
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+    const targetSug = suggestionId
+      ? suggestions.find(s => s.suggestionId === suggestionId)
+      : suggestions.find(s => s.status === "queued" && s.songId === songId);
+    if (targetSug) {
+      await updateDoc(doc(db, ROOMS_COLLECTION, code, "suggestions", targetSug.suggestionId), {
+        status: "playing",
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+    return roundId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `${ROOMS_COLLECTION}/${code}`);
+  }
+}
+
+export async function fetchCatalogSongById(songId) {
+  const cleanId = String(songId || "").trim();
+  if (!cleanId || !ID_PATTERN.test(cleanId)) return null;
+  try {
+    const snap = await getDoc(doc(db, SONGS_COLLECTION, cleanId));
+    return snap.exists() ? { id: snap.id, docId: snap.id, ...snap.data() } : null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `${SONGS_COLLECTION}/${cleanId}`);
+  }
+}
+
+export async function hostSetRoomStatus(code, room, status) {
+  if (!ROOM_CODE_PATTERN.test(code || "") || !room) return;
+  const nextPhase = clampInt((room.phaseSeq || 1) + 1, 1, 1000000, 2);
+  try {
+    lastSyncWriteSentAt = Date.now();
+    await updateDoc(doc(db, ROOMS_COLLECTION, code), {
+      status,
+      phaseSeq: nextPhase,
+      transitionDeadline: 0,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -631,6 +1126,7 @@ export async function leaveRoom(code, user, roomData) {
   if (!user?.uid || !ROOM_CODE_PATTERN.test(code || "")) return;
   const ref = doc(db, ROOMS_COLLECTION, code);
   const path = `${ROOMS_COLLECTION}/${code}`;
+  leaveRoomSession();
   try {
     if (roomData?.hostId === user.uid) {
       await deleteDoc(ref);

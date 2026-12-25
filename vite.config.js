@@ -1,13 +1,5 @@
 import { defineConfig } from "vite";
-import { fileURLToPath, URL } from "node:url";
-
 export default defineConfig({
-  resolve: {
-    alias: [
-      { find: /^three\/addons\/(.*)/, replacement: fileURLToPath(new URL("./vendor/examples/jsm/$1", import.meta.url)) },
-      { find: /^three$/, replacement: fileURLToPath(new URL("./vendor/build/three.module.min.js", import.meta.url)) },
-    ],
-  },
   server: {
     host: "0.0.0.0",
     port: 3000,

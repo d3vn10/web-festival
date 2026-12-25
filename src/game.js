@@ -1,11 +1,23 @@
 import { songs, instruments, difficulties, duration, makeChart, scheduleSong, analyseMix } from "./music.js";
 import { createTraining } from "./training.js";
 import { mountTrainingPanel } from "./training-panel.js";
-import { loadLibraryChart, refreshMusicLibrary } from "./song-package.js";
+import { loadLibraryChart, fetchMidiChart, refreshMusicLibrary } from "./song-package.js";
 import { mountHomeView, getAutoStartQueue } from "./home-view.js";
 import { mountHeaderVolumeControl, getEffectiveVolume, subscribeMasterVolume } from "./audio-settings.js";
 import { mountHeaderAuth } from "./header-ui.js";
-import { submitScore } from "./account-service.js";
+import {
+  ROOM_TRANSITION_MS,
+  fetchCatalogSongById,
+  getAccountState,
+  getActiveRoomState,
+  getRoomServerNow,
+  isPlayerReadyForPhase,
+  renderAvatarHtml,
+  setRoomReady,
+  submitScore,
+  subscribeActiveRoom,
+  updateRoomLiveStats,
+} from "./account-service.js";
 
 let createHighway;
 import("./highway-3d.js").then(module => {
@@ -90,8 +102,68 @@ function keySettings() {
 }
 const hitWindow = 0.145;
 const scrollTime = 1.85;
+const MIN_BREAK_SEC = 6.0;
 const steps = ["Songs", "Instrument", "Difficulty"];
 const compactTime = seconds => `${Math.floor(Math.round(seconds) / 60)}:${String(Math.round(seconds) % 60).padStart(2, "0")}`;
+
+function computeNoteBreaks(notes, length) {
+  if (!Array.isArray(notes) || !notes.length || !Number.isFinite(length) || length <= MIN_BREAK_SEC) return [];
+  const sorted = [...notes].sort((a, b) => a.time - b.time);
+  const breaks = [];
+  let cursor = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const note = sorted[i];
+    const nStart = Math.max(0, Number(note.time) || 0);
+    const nDur = Math.max(0, Number(note.duration) || 0);
+    const nEnd = nStart + nDur;
+    if (nStart - cursor >= MIN_BREAK_SEC) {
+      breaks.push({
+        start: cursor,
+        end: nStart,
+        appearAt: Math.max(cursor, nStart - scrollTime),
+        isIntro: cursor === 0,
+        isOutro: false,
+      });
+    }
+    if (nEnd > cursor) cursor = nEnd;
+  }
+  if (length - cursor >= MIN_BREAK_SEC + 1.5) {
+    breaks.push({
+      start: cursor,
+      end: length,
+      appearAt: length,
+      isIntro: false,
+      isOutro: true,
+    });
+  }
+  return breaks;
+}
+
+function findActiveBreak(breaks, time) {
+  if (!Array.isArray(breaks) || !breaks.length) return { item: null, index: -1 };
+  for (let i = 0; i < breaks.length; i++) {
+    const br = breaks[i];
+    if (time >= br.start && time < br.end) return { item: br, index: i };
+  }
+  return { item: null, index: -1 };
+}
+
+function renderScrubberBreaks() {
+  const container = root.querySelector("#song-break-markers");
+  if (!container || !run) return;
+  const len = Math.max(1, run.length || 1);
+  const breaks = run.breakSections || [];
+  container.innerHTML = breaks.map((br, idx) => {
+    const leftPct = Math.max(0, Math.min(100, (br.start / len) * 100));
+    const widthPct = Math.max(0.4, Math.min(100 - leftPct, ((br.end - br.start) / len) * 100));
+    const dur = Math.round(br.end - br.start);
+    const label = br.isOutro
+      ? `Outro · ${compactTime(br.start)}–${compactTime(br.end)} (${dur}s)`
+      : `${br.isIntro ? "Intro break" : "Break"} · ${compactTime(br.start)}–${compactTime(br.end)} (${dur}s)`;
+    return `<div class="wf-scrubber-break" data-break-idx="${idx}" title="${escapeAttr(label)}" style="left:${leftPct.toFixed(3)}%;width:${widthPct.toFixed(3)}%;"></div>`;
+  }).join("");
+  run.activeBreakIdx = -1;
+}
 
 let song = songs[0];
 let instrument = "lead";
@@ -160,22 +232,178 @@ brand?.addEventListener("click", event => {
   openHome(null);
 });
 
+let activePlayCurtain = null;
+let loadingLibraryEntry = false;
+
+const escapeAttr = value => String(value ?? "").replace(/[&<>"']/g, ch =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+
+function beginPlayTransition({
+  title = "Get Ready",
+  artist = "",
+  coverArtUrl = "",
+  instrument: part = "lead",
+  difficulty: level = "normal",
+  status = "Loading audio & chart…",
+} = {}) {
+  activePlayCurtain?.abort(true);
+  const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const partLabel = instruments[part] || part || "Lead";
+  const diffMeta = difficulties[level] || difficulties.normal;
+  const lanes = diffMeta?.lanes || 5;
+  const positions = lanes === 3 ? [0, 2, 4] : lanes === 4 ? [0, 1, 3, 4] : [0, 1, 2, 3, 4];
+
+  const curtain = document.createElement("div");
+  curtain.id = "wf-transition-curtain";
+  curtain.className = "wf-curtain";
+  curtain.setAttribute("role", "status");
+  curtain.setAttribute("aria-live", "polite");
+
+  const safeCover = coverArtUrl && /^(https?:\/\/|\/|blob:|data:image\/)/.test(coverArtUrl) ? coverArtUrl : "";
+  const artHtml = safeCover
+    ? `<img src="${escapeAttr(safeCover)}" alt="" class="w-full h-full object-cover">`
+    : `<svg viewBox="0 0 120 120" class="w-full h-full" aria-hidden="true">
+         <rect width="120" height="120" fill="#090F13"/>
+         <circle cx="60" cy="60" r="34" stroke="#B8F146" stroke-width="4" fill="none" stroke-opacity="0.7"/>
+         <circle cx="60" cy="60" r="11" stroke="#56D6E8" stroke-width="3" fill="none"/>
+       </svg>`;
+
+  const lanePills = positions.map(pos => {
+    const label = keyLabel(keys[pos] || "");
+    const c = colors[pos] || "#B8F146";
+    return `<span class="min-w-[2.5rem] px-2.5 py-1.5 bg-dark-surface-container-lowest border border-border-subtle border-b-2 rounded-xs font-mono text-title-md text-dark-on-surface text-center" style="border-bottom-color:${c};">${escapeTitle(label)}</span>`;
+  }).join("");
+
+  curtain.innerHTML = `
+    <div class="wf-curtain-card bg-dark-surface-container-low border border-electric-cyan/50 rounded-md p-gutter-xl flex flex-col gap-gutter-lg cyber-panel">
+      <div class="flex items-center justify-between gap-gutter-sm">
+        <span class="inline-flex items-center gap-2 font-label text-label-sm uppercase tracking-widest text-acid-lime">
+          <span class="w-2 h-2 rounded-full bg-acid-lime animate-pulse" aria-hidden="true"></span>
+          <span>GET READY</span>
+        </span>
+        <span class="px-2 py-0.5 bg-dark-surface-container-lowest border border-electric-cyan/40 rounded-xs font-label text-label-sm uppercase tracking-wider text-electric-cyan">
+          ${escapeTitle(partLabel.toUpperCase())} · ${escapeTitle((diffMeta?.label || level).toUpperCase())}
+        </span>
+      </div>
+
+      <div class="flex items-center gap-gutter-lg min-w-0">
+        <div class="w-20 h-20 sm:w-24 sm:h-24 shrink-0 bg-dark-surface-container-lowest border border-electric-cyan/40 rounded-sm overflow-hidden flex items-center justify-center">
+          ${artHtml}
+        </div>
+        <div class="min-w-0 flex-1 flex flex-col gap-1">
+          <h2 class="font-display text-headline-md sm:text-headline-lg text-dark-on-surface cyber-text-glow truncate m-0">${escapeTitle(title)}</h2>
+          ${artist ? `<p class="font-body text-body-md text-dark-on-surface-variant truncate m-0">${escapeTitle(artist)}</p>` : ""}
+          <div class="flex items-center gap-2 pt-1.5 text-electric-cyan">
+            <span class="wf-spinner wf-spinner-sm shrink-0" aria-hidden="true"></span>
+            <span data-curtain-status class="font-body text-body-sm text-electric-cyan truncate">${escapeTitle(status)}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex flex-col gap-1.5 pt-gutter-sm border-t border-border-subtle">
+        <span class="font-label text-label-sm uppercase tracking-wider text-dark-on-surface-variant">Hands on your lane keys</span>
+        <div class="flex flex-wrap items-center gap-2">${lanePills}</div>
+      </div>
+    </div>
+  `;
+
+  document.body.append(curtain);
+  void curtain.offsetHeight;
+  curtain.classList.add("is-visible");
+
+  const openedAt = performance.now();
+  const card = curtain.querySelector(".wf-curtain-card");
+  const statusEl = curtain.querySelector("[data-curtain-status]");
+  let closed = false;
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  const controller = {
+    fadeInPromise: wait(reduced ? 60 : 280),
+    setStatus(msg) {
+      if (!closed && statusEl) statusEl.textContent = msg;
+    },
+    async enterBlack({ minDisplayMs = 450 } = {}) {
+      if (closed) return;
+      await controller.fadeInPromise;
+      if (closed) return;
+      const elapsed = performance.now() - openedAt;
+      if (minDisplayMs > elapsed) await wait(minDisplayMs - elapsed);
+      if (closed) return;
+      card?.classList.add("is-hidden");
+      await wait(reduced ? 40 : 200);
+    },
+    async finish() {
+      if (closed) return;
+      closed = true;
+      if (activePlayCurtain === controller) activePlayCurtain = null;
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      curtain.classList.remove("is-visible");
+      curtain.classList.add("is-leaving");
+      await wait(reduced ? 60 : 390);
+      curtain.remove();
+    },
+    abort(immediate = false) {
+      if (closed) return;
+      closed = true;
+      if (activePlayCurtain === controller) activePlayCurtain = null;
+      if (immediate) {
+        curtain.remove();
+        return;
+      }
+      curtain.classList.remove("is-visible");
+      curtain.classList.add("is-leaving");
+      setTimeout(() => curtain.remove(), reduced ? 60 : 390);
+    },
+  };
+
+  activePlayCurtain = controller;
+  return controller;
+}
+
 async function playLibraryEntry(entries, owner = closeEditor) {
+  if (loadingLibraryEntry || run || starting) return;
+  loadingLibraryEntry = true;
   const [entry, ...remaining] = entries;
-  await unlockAudio();
-  const chart = entry.builtin ? undefined : await loadLibraryChart(entry, audio);
-  if (run || starting || owner !== closeEditor) return;
+  const builtinTrack = entry.builtin ? songs.find(s => s.id === entry.builtin) : null;
+  const curtain = beginPlayTransition({
+    title: entry.title || builtinTrack?.title || "Loading Track",
+    artist: entry.artist || "",
+    coverArtUrl: entry.coverArtUrl || "",
+    instrument: entry.instrument || instrument,
+    difficulty: entry.difficulty || difficulty,
+    status: "Loading audio & chart…",
+  });
+  let chart;
+  try {
+    await unlockAudio();
+    chart = entry.builtin ? undefined : await loadLibraryChart(entry, audio);
+    if (run || starting || owner !== closeEditor) {
+      curtain.abort();
+      return;
+    }
+    curtain.setStatus("Entering stage…");
+    await curtain.enterBlack({ minDisplayMs: 520 });
+    if (run || starting || owner !== closeEditor) {
+      curtain.abort();
+      return;
+    }
+  } catch (err) {
+    curtain.abort();
+    throw err;
+  } finally {
+    loadingLibraryEntry = false;
+  }
   closeEditor?.();
   closeEditor = undefined;
   libraryRun = true;
   nextSongs = remaining;
   custom = chart;
   if (entry.builtin) {
-    song = songs.find(song => song.id === entry.builtin);
+    song = builtinTrack;
     instrument = entry.instrument;
     difficulty = entry.difficulty;
   }
-  await start();
+  await start(undefined, null, curtain);
 }
 
 async function openEditor() {
@@ -260,19 +488,45 @@ function audioError() {
   if (!error.isConnected) root.append(error);
 }
 
-async function start(startAt) {
-  if (run || starting) return;
+async function start(startAt, roomContext = null, curtain = null) {
+  if (run || starting) {
+    curtain?.abort();
+    return;
+  }
   starting = true;
   endPreview();
+  if (!curtain) {
+    curtain = beginPlayTransition({
+      title: custom?.title ?? song?.title ?? "Get Ready",
+      artist: custom?.artist || "",
+      coverArtUrl: custom?.coverArtUrl || "",
+      instrument: custom?.difficulty ? (custom?.instrument ?? instrument) : instrument,
+      difficulty: custom?.difficulty ?? difficulty,
+      status: "Preparing stage…",
+    });
+    await curtain.enterBlack({ minDisplayMs: startAt !== undefined ? 0 : 240 });
+  }
   try {
     await unlockAudio();
-    const startTime = audio.currentTime + (startAt === undefined ? 2.5 : (startAt - Date.now()) / 1000);
-    if (startTime < audio.currentTime + 0.05) {
-      const message = document.createElement("p");
-      message.role = "status";
-      message.textContent = "The room start time has passed. Ask the host to start another round.";
-      root.append(message);
-      return;
+    let offset = 0;
+    let startTime = audio.currentTime + 3.15;
+    if (startAt !== undefined) {
+      const deltaSec = (startAt - Date.now()) / 1000;
+      if (deltaSec >= 0.25) {
+        startTime = audio.currentTime + deltaSec;
+      } else if (deltaSec > -30) {
+        // Late-join catch-up: keep exact audio/chart timeline aligned across players
+        const preroll = 1.6;
+        offset = Math.max(0, preroll - deltaSec);
+        startTime = audio.currentTime + preroll;
+      } else {
+        curtain?.abort();
+        const message = document.createElement("p");
+        message.role = "status";
+        message.textContent = "The room start time has passed. Ask the host to start another round.";
+        root.append(message);
+        return;
+      }
     }
     const level = custom?.difficulty ?? difficulty;
     const part = custom?.instrument ?? instrument;
@@ -286,18 +540,49 @@ async function start(startAt) {
     masterGain.connect(audio.destination);
     const length = custom ? custom.length ?? custom.buffer.duration : duration(song);
     const notes = custom ? custom.notes.map(note => ({ ...note, state: "pending" })) : makeChart(song, part, level);
+    if (offset > 0) {
+      for (const note of notes) {
+        if (note.time < offset) note.state = "skipped";
+      }
+    }
     const title = custom?.title ?? song.title;
+    const genre = String(custom?.genre || song?.genre || "").trim();
+    const stageTheme = resolveGenreTheme(genre, title);
+    const stageSequence = buildStageSequence(title, genre);
     const palette = (custom
       ? Array.from(title).reduce((code, char) => (Math.imul(code, 31) + char.codePointAt(0)) >>> 0, 0)
       : songs.indexOf(song)) % stagePalettes.length;
+    const breakSections = computeNoteBreaks(notes, length);
     run = {
-      notes, originalNotes: notes, length, rate: 1, offset: 0,
+      notes, originalNotes: notes, length, rate: 1, offset,
       startTime, lanes, positions, mix, masterGain, analyser, spectrum: new Uint8Array(analyser.frequencyBinCount),
-      hitBurst: 0, effects: [], nextPending: 0, online: startAt !== undefined,
+      hitBurst: 0, effects: [], nextPending: 0, online: startAt !== undefined || Boolean(roomContext?.code),
+      roomCode: roomContext?.code || "", roundId: roomContext?.roundId || "",
+      lastRoomSyncAt: 0, lastSyncedKey: "",
       palette: stagePalettes[palette], accuracyShade: 0, shadeAt: audio.currentTime, misses: 0,
       score: 0, streak: 0, bestStreak: 0, hits: 0, perfect: 0, flashes: [], pressed: new Set(), holds: new Map(),
       groove: true, particles: [], shockwaves: [], floatingJudgments: [], scrubbing: false, finished: false,
-      title, part, level, bpm: custom?.bpm ?? song.bpm,
+      title, genre, part, level, bpm: custom?.bpm ?? song.bpm,
+      stageTheme, stageSequence,
+      breakSections, highwayAlpha: 1, highwayAlphaAt: audio.currentTime, activeBreakIdx: -1, lastBreakKey: "",
+      stageFx: {
+        intensity: 0.08,
+        bass: 0,
+        mid: 0,
+        high: 0,
+        lastBeatIndex: -1,
+        milestoneFlash: 0,
+        milestoneColor: stageTheme.primary,
+        skyWaves: [],
+        embers: [],
+        warpStars: Array.from({ length: 110 }, (_, i) => ({
+          angle: ((i * 137.508) % 360) * (Math.PI / 180),
+          dist: 0.06 + ((i * 29) % 94) / 100,
+          speed: 0.22 + ((i * 43) % 78) / 100,
+          size: 0.95 + (i % 3) * 0.55,
+          alpha: 0.35 + ((i * 19) % 55) / 100,
+        })),
+      },
     };
     if (headerEl) headerEl.hidden = true;
     scheduleRunMusic();
@@ -322,6 +607,7 @@ async function start(startAt) {
                 <span id="song-time" class="font-mono text-mono-md tabular-nums text-dark-on-surface">0:00</span>
                 <div id="song-scrubber" class="wf-scrubber" role="slider" aria-label="Seek song position" aria-valuemin="0" aria-valuemax="${Math.round(length)}" aria-valuenow="0" tabindex="0">
                   <div class="wf-scrubber-track">
+                    <div id="song-break-markers" class="wf-scrubber-breaks" aria-hidden="true"></div>
                     <div id="song-progress-bar" class="wf-scrubber-fill"></div>
                     <div id="song-scrubber-thumb" class="wf-scrubber-thumb"></div>
                   </div>
@@ -336,6 +622,7 @@ async function start(startAt) {
             </div>
 
             <div class="flex items-center gap-gutter-sm justify-self-end">
+              <div id="gameplay-header-volume"></div>
               <button id="btn-training-toggle" type="button" aria-expanded="false" aria-controls="training-panel" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm bg-dark-surface-container-low text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-lg hover:bg-dark-surface-container-high hover:border-electric-cyan transition-colors duration-state-change ease-state-change">
                 <span class="material-symbols-outlined text-title-lg" aria-hidden="true">tune</span>
                 <span>Training</span>
@@ -352,6 +639,8 @@ async function start(startAt) {
 
         <div class="play-stage relative flex-1 min-h-0 w-full overflow-hidden">
           <canvas id="highway-canvas" class="absolute inset-0 z-[2] w-full h-full block pointer-events-none" aria-label="Live rhythm highway"></canvas>
+          <div id="wf-countdown-overlay" hidden class="wf-countdown-wrap" aria-hidden="true"></div>
+          <div id="wf-break-overlay" hidden class="wf-break-wrap" aria-live="polite"></div>
 
           <main class="relative z-10 w-full h-full flex flex-col justify-end px-page-margin py-gutter-xl pointer-events-none">
             <!-- Bottom-Left Score Panel adjacent to Note Highway -->
@@ -388,11 +677,68 @@ async function start(startAt) {
                   </button>`).join("")}
               </div>
             </div>
+
+            <!-- Live Multiplayer Room Standings HUD (Bottom-Right when in room) -->
+            <aside id="wf-mp-hud" hidden aria-label="Live room standings" class="pointer-events-auto absolute right-6 bottom-6 w-64 bg-dark-surface-container-lowest/90 border border-electric-cyan/40 rounded-md p-gutter-md flex flex-col gap-gutter-xs cyber-panel"></aside>
           </main>
         </div>
       </div>
     `;
     const view = root.firstElementChild;
+    renderScrubberBreaks();
+    run.unmountVolume = mountHeaderVolumeControl(view.querySelector("#gameplay-header-volume"));
+    const mpHud = view.querySelector("#wf-mp-hud");
+    if (run.roomCode && mpHud) {
+      const currentRun = run;
+      currentRun.unmountRoomHud = subscribeActiveRoom(({ code, room }) => {
+        if (!run || run !== currentRun || !mpHud.isConnected) return;
+        if (!code || !room) {
+          mpHud.hidden = true;
+          return;
+        }
+        const members = Array.isArray(room.memberIds) ? room.memberIds : [];
+        const players = room.players || {};
+        const { user } = getAccountState();
+        const ranked = members.map(uid => {
+          const p = players[uid] || {};
+          const activeStats = p.scoreRoundId === currentRun.roundId;
+          return {
+            uid,
+            name: p.name || "Player",
+            avatarUrl: p.avatarUrl || "",
+            part: p.instrument || "lead",
+            score: activeStats ? Number(p.score || 0) : 0,
+            streak: activeStats ? Number(p.streak || 0) : 0,
+            finished: Boolean(activeStats && p.finished),
+          };
+        }).sort((a, b) => b.score - a.score);
+        mpHud.hidden = false;
+        mpHud.innerHTML = `
+          <div class="flex items-center justify-between gap-2 pb-1 border-b border-border-subtle">
+            <span class="font-label text-label-sm uppercase tracking-wider text-electric-cyan">Room ${escapeTitle(code)}</span>
+            <span class="font-mono text-mono-sm text-acid-lime">${ranked.length}/4</span>
+          </div>
+          <div class="flex flex-col gap-1.5">
+            ${ranked.map((item, idx) => {
+              const isYou = item.uid === user?.uid;
+              return `
+                <div class="flex items-center justify-between gap-2 px-1.5 py-1 rounded-xs ${isYou ? "bg-acid-lime/15 border border-acid-lime/40" : "bg-dark-surface-container/60"}">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="font-mono text-mono-sm text-dark-on-surface-variant w-4">#${idx + 1}</span>
+                    ${renderAvatarHtml(item.avatarUrl, item.name, "w-6 h-6")}
+                    <div class="min-w-0">
+                      <div class="font-label text-body-sm text-dark-on-surface truncate">${escapeTitle(item.name)}</div>
+                      <div class="font-mono text-[10px] text-dark-on-surface-variant">${escapeTitle(instruments[item.part] || item.part)}${item.finished ? " · DONE" : item.streak ? ` · ${item.streak}×` : ""}</div>
+                    </div>
+                  </div>
+                  <span class="font-mono text-body-sm tabular-nums text-acid-lime shrink-0">${item.score.toLocaleString()}</span>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `;
+      });
+    }
     const grooveBtn = view.querySelector("#btn-groove-toggle");
     const grooveLabel = view.querySelector("#groove-label");
     grooveBtn?.addEventListener("click", () => {
@@ -495,7 +841,9 @@ async function start(startAt) {
     }
     if (brand) brand.inert = true;
     run.frame = requestAnimationFrame(draw);
+    void curtain?.finish();
   } catch {
+    curtain?.abort();
     stopRun();
     if (custom || libraryRun) await reopenCustom();
     else render();
@@ -549,7 +897,8 @@ function seekTraining(time) {
   for (const note of run.originalNotes) note.state = note.time < time ? "skipped" : "pending";
   run.holds.clear();
   Object.assign(run, { score: 0, hits: 0, perfect: 0, streak: 0, bestStreak: 0,
-    effects: [], flashes: [], judgmentAt: undefined, misses: 0, accuracyShade: 0 });
+    effects: [], flashes: [], judgmentAt: undefined, misses: 0, accuracyShade: 0,
+    highwayAlpha: undefined, highwayAlphaAt: undefined });
   applyTrainingNotes();
   return true;
 }
@@ -583,6 +932,8 @@ function applyTrainingNotes() {
     }
   }
   run.nextPending = 0;
+  run.breakSections = computeNoteBreaks(run.notes, run.length);
+  renderScrubberBreaks();
 }
 
 // A YouTube video is both the audio and the background. Its clock leads: the run's
@@ -649,6 +1000,7 @@ async function startVideo(id, offset, canvas) {
 }
 
 function stopRun() {
+  activePlayCurtain?.abort(true);
   if (!run) return;
   cancelAnimationFrame(run.frame);
   run.stopMusic?.();
@@ -657,6 +1009,10 @@ function stopRun() {
   try { run.masterGain?.disconnect(); } catch { /* ignore */ }
   if (masterGain === run.masterGain) masterGain = undefined;
   run.stage?.dispose();
+  run.highwayFadeCanvas = null;
+  run.unmountVolume?.();
+  run.unmountRoomHud?.();
+  run.clearResultsOverlay?.();
   run = undefined;
   if (brand) brand.inert = false;
   if (headerEl) headerEl.hidden = false;
@@ -746,6 +1102,16 @@ function scoreHit(matchingIndex, perfect) {
   if (!run.training?.streaksDisabled()) {
     run.streak++;
     run.bestStreak = Math.max(run.streak, run.bestStreak);
+    if (run.stageFx && (run.streak === 10 || run.streak === 20 || run.streak === 30 || run.streak % 25 === 0)) {
+      run.stageFx.milestoneFlash = 1;
+      run.stageFx.milestoneColor = run.streak >= 30 ? run.stageTheme.accent : run.stageTheme.primary;
+      run.stageFx.skyWaves.push({
+        r: 0.04,
+        alpha: 0.92,
+        speed: 0.022,
+        color: run.streak >= 30 ? run.stageTheme.accentRgb : run.stageTheme.primaryRgb,
+      });
+    }
   }
   run.score += (perfect ? 100 : 70) * multiplier();
   run.flashes[lane] = audio.currentTime;
@@ -826,7 +1192,7 @@ function draw() {
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
   }
   ctx.clearRect(0, 0, w, h);
-  const beat = 60 / (custom?.bpm ?? song.bpm);
+  const beat = 60 / (run.bpm || custom?.bpm || song?.bpm || 120);
   const judgments = run.hits + run.misses;
   const targetShade = Math.min(1, run.misses / Math.max(4, judgments) * 1.35);
   run.accuracyShade += (targetShade - run.accuracyShade) * (1 - Math.exp(-Math.max(0, now - run.shadeAt) * 2));
@@ -861,13 +1227,194 @@ function draw() {
       run.stage = undefined;
     }
   }
+  const breakInfo = findActiveBreak(run.breakSections, time);
+  const activeBreak = breakInfo.item;
+  let targetHighwayAlpha = 1;
+  if (activeBreak) {
+    const hideAt = activeBreak.isIntro ? 0.35 : activeBreak.start + 0.45;
+    const showAt = activeBreak.isOutro ? activeBreak.end + 10 : Math.max(hideAt + 0.5, activeBreak.end - (scrollTime + 0.55));
+    if (time >= hideAt && time < showAt) targetHighwayAlpha = 0;
+  }
+  if (run.highwayAlpha === undefined || reduced) {
+    run.highwayAlpha = targetHighwayAlpha;
+  } else {
+    const alphaDt = Math.min(0.1, Math.max(0, now - (run.highwayAlphaAt ?? now)));
+    const rate = targetHighwayAlpha < run.highwayAlpha ? 5.5 : 7.0;
+    run.highwayAlpha += (targetHighwayAlpha - run.highwayAlpha) * (1 - Math.exp(-alphaDt * rate));
+    if (run.highwayAlpha < 0.01) run.highwayAlpha = 0;
+    else if (run.highwayAlpha > 0.99) run.highwayAlpha = 1;
+  }
+  run.highwayAlphaAt = now;
+  const playStageEl = root.querySelector(".play-stage");
+  if (playStageEl) playStageEl.classList.toggle("wf-break-stage", run.highwayAlpha < 0.45);
+
   const target = h * .85;
-  drawCyberpunkHighway(w, h, time, now, beat, flare, pulse, reduced);
-  drawHud(w, time, length, target, now, pulse, reduced);
+  drawCyberpunkHighway(w, h, time, now, beat, flare, pulse, reduced, run.highwayAlpha);
+  drawHud(w, time, length, target, now, pulse, reduced, breakInfo);
+  if (run.roomCode && run.roundId && !run.finished && Date.now() - run.lastRoomSyncAt >= 1800) {
+    const syncKey = `${run.score}:${run.streak}:${run.hits}`;
+    if (syncKey !== run.lastSyncedKey) {
+      run.lastRoomSyncAt = Date.now();
+      run.lastSyncedKey = syncKey;
+      const { user, profile } = getAccountState();
+      const totalJudged = run.hits + run.misses;
+      const acc = totalJudged ? run.hits / totalJudged : 1;
+      void updateRoomLiveStats(run.roomCode, user, profile, {
+        roundId: run.roundId,
+        instrument: run.part,
+        difficulty: run.level,
+        score: run.score,
+        accuracy: acc,
+        streak: run.streak,
+        bestStreak: run.bestStreak,
+        finished: false,
+      });
+    }
+  }
   run.frame = requestAnimationFrame(draw);
 }
 
 const cyberLaneColors = ["#F26444", "#E8D24A", "#B8F146", "#56D6E8", "#9B82F3"];
+const STAGE_GENRE_THEMES = {
+  metal: {
+    name: "Crimson Forge",
+    skyTop: "#080407", skyMid: "#1B0910", skyHorizon: "#38111B",
+    groundTop: "#1A0A10", groundBot: "#080507",
+    sunTop: "#FFE6C7", sunMid: "#FF3B5C", sunBot: "#FF6B1A",
+    mountainTop: "#240E16", mountainEdge: "#FF4D5A",
+    primary: "#FF3B5C", primaryRgb: "255, 59, 92",
+    secondary: "#FF8424", secondaryRgb: "255, 132, 36",
+    accent: "#FFD166", accentRgb: "255, 209, 102",
+    gridRgb: "255, 77, 90",
+  },
+  rock: {
+    name: "Amber Arena",
+    skyTop: "#080B14", skyMid: "#161B33", skyHorizon: "#362028",
+    groundTop: "#1B1324", groundBot: "#080B11",
+    sunTop: "#FFF3C4", sunMid: "#FF9E2C", sunBot: "#E84A5F",
+    mountainTop: "#1C1B30", mountainEdge: "#FF9E2C",
+    primary: "#FF9E2C", primaryRgb: "255, 158, 44",
+    secondary: "#E84A5F", secondaryRgb: "232, 74, 95",
+    accent: "#56D6E8", accentRgb: "86, 214, 232",
+    gridRgb: "255, 158, 44",
+  },
+  electronic: {
+    name: "Cyber Prism",
+    skyTop: "#060916", skyMid: "#10163B", skyHorizon: "#28154F",
+    groundTop: "#141130", groundBot: "#060913",
+    sunTop: "#E8FFFF", sunMid: "#3BF2FF", sunBot: "#D946EF",
+    mountainTop: "#16183D", mountainEdge: "#3BF2FF",
+    primary: "#3BF2FF", primaryRgb: "59, 242, 255",
+    secondary: "#D946EF", secondaryRgb: "217, 70, 239",
+    accent: "#B8F146", accentRgb: "184, 241, 70",
+    gridRgb: "217, 70, 239",
+  },
+  pop: {
+    name: "Magenta Velvet",
+    skyTop: "#0C091B", skyMid: "#22123B", skyHorizon: "#441744",
+    groundTop: "#21102B", groundBot: "#0A0812",
+    sunTop: "#FFF0F7", sunMid: "#FF5CA8", sunBot: "#5CE1E6",
+    mountainTop: "#231438", mountainEdge: "#FF5CA8",
+    primary: "#FF5CA8", primaryRgb: "255, 92, 168",
+    secondary: "#5CE1E6", secondaryRgb: "92, 225, 230",
+    accent: "#FFE46B", accentRgb: "255, 228, 107",
+    gridRgb: "255, 92, 168",
+  },
+  punk: {
+    name: "Acid Underground",
+    skyTop: "#070D0E", skyMid: "#102124", skyHorizon: "#233224",
+    groundTop: "#111D1B", groundBot: "#070B0C",
+    sunTop: "#F7FFE0", sunMid: "#B8F146", sunBot: "#FF5E4D",
+    mountainTop: "#152622", mountainEdge: "#B8F146",
+    primary: "#B8F146", primaryRgb: "184, 241, 70",
+    secondary: "#FF5E4D", secondaryRgb: "255, 94, 77",
+    accent: "#56D6E8", accentRgb: "86, 214, 232",
+    gridRgb: "184, 241, 70",
+  },
+  hiphop: {
+    name: "Royal Gold",
+    skyTop: "#080612", skyMid: "#190E33", skyHorizon: "#381B52",
+    groundTop: "#19102E", groundBot: "#07050E",
+    sunTop: "#FFF7D1", sunMid: "#FFC83D", sunBot: "#9B5DE5",
+    mountainTop: "#1B1233", mountainEdge: "#FFC83D",
+    primary: "#FFC83D", primaryRgb: "255, 200, 61",
+    secondary: "#A855F7", secondaryRgb: "168, 85, 247",
+    accent: "#3CE8B5", accentRgb: "60, 232, 181",
+    gridRgb: "168, 85, 247",
+  },
+  roots: {
+    name: "Desert Sunset",
+    skyTop: "#071014", skyMid: "#11262D", skyHorizon: "#3A2218",
+    groundTop: "#1D1617", groundBot: "#080D10",
+    sunTop: "#FFF4D2", sunMid: "#FFB74D", sunBot: "#E06D44",
+    mountainTop: "#1A2226", mountainEdge: "#FFB74D",
+    primary: "#FFB74D", primaryRgb: "255, 183, 77",
+    secondary: "#3ED6C8", secondaryRgb: "62, 214, 200",
+    accent: "#F48C5E", accentRgb: "244, 140, 94",
+    gridRgb: "62, 214, 200",
+  },
+  classical: {
+    name: "Celestial Aurora",
+    skyTop: "#050A14", skyMid: "#0D1E38", skyHorizon: "#183354",
+    groundTop: "#0D1B2E", groundBot: "#050912",
+    sunTop: "#F0FDFF", sunMid: "#67E8F9", sunBot: "#818CF8",
+    mountainTop: "#10213A", mountainEdge: "#67E8F9",
+    primary: "#67E8F9", primaryRgb: "103, 232, 249",
+    secondary: "#818CF8", secondaryRgb: "129, 140, 248",
+    accent: "#6EE7B7", accentRgb: "110, 231, 183",
+    gridRgb: "129, 140, 248",
+  },
+  defaultCyber: {
+    name: "WebFest Neon",
+    skyTop: "#090F13", skyMid: "#101726", skyHorizon: "#2A1F3D",
+    groundTop: "#121324", groundBot: "#090F13",
+    sunTop: "#F7FFE0", sunMid: "#56D6E8", sunBot: "#E86442",
+    mountainTop: "#191E30", mountainEdge: "#56D6E8",
+    primary: "#56D6E8", primaryRgb: "86, 214, 232",
+    secondary: "#9B82F3", secondaryRgb: "155, 130, 243",
+    accent: "#B8F146", accentRgb: "184, 241, 70",
+    gridRgb: "155, 130, 243",
+  },
+};
+
+function hashSeed(text) {
+  return Array.from(String(text || "")).reduce((acc, ch) => (Math.imul(acc, 31) + ch.codePointAt(0)) >>> 0, 7);
+}
+
+function resolveGenreTheme(genre, title) {
+  const g = String(genre || "").toLowerCase();
+  if (/metal|heavy|thrash|death|doom|djent|hardcore|sludge|industrial/.test(g)) return STAGE_GENRE_THEMES.metal;
+  if (/punk|grunge|emo|alt|alternative|indie|ska|garage/.test(g)) return STAGE_GENRE_THEMES.punk;
+  if (/electronic|edm|synth|techno|house|trance|dubstep|electro|dnb|drum|cyber|vapor|chiptune|arcade/.test(g)) return STAGE_GENRE_THEMES.electronic;
+  if (/pop|dance|disco|k-?pop|j-?pop|electropop|synthpop/.test(g)) return STAGE_GENRE_THEMES.pop;
+  if (/hip|rap|trap|r&b|rnb|soul|funk|urban/.test(g)) return STAGE_GENRE_THEMES.hiphop;
+  if (/country|folk|blues|acoustic|americana|bluegrass|reggae|latin|world/.test(g)) return STAGE_GENRE_THEMES.roots;
+  if (/classical|soundtrack|orchestr|jazz|fusion|instrumental|score|ambient|new age/.test(g)) return STAGE_GENRE_THEMES.classical;
+  if (/rock|arena|glam|southern|aor/.test(g)) return STAGE_GENRE_THEMES.rock;
+  const fallbackKeys = ["defaultCyber", "rock", "electronic", "pop", "classical"];
+  return STAGE_GENRE_THEMES[fallbackKeys[hashSeed(title) % fallbackKeys.length]];
+}
+
+function buildStageSequence(title, genre) {
+  const g = String(genre || "").toLowerCase();
+  let preferred = 0;
+  if (/electronic|edm|synth|techno|house|trance|dubstep|cyber/.test(g)) preferred = 2;
+  else if (/metal|heavy|thrash|hardcore|industrial/.test(g)) preferred = 3;
+  else if (/pop|hip|rap|r&b|funk|dance/.test(g)) preferred = 1;
+  else if (/classical|ambient|soundtrack|jazz|acoustic|folk/.test(g)) preferred = 4;
+  else preferred = hashSeed(title) % 5;
+
+  const pool = [0, 1, 2, 3, 4];
+  const seed = hashSeed(`${genre}:${title}`);
+  const seq = [preferred];
+  const rest = pool.filter(v => v !== preferred);
+  for (let i = 0; i < 3 && rest.length; i++) {
+    const pick = (seed + i * 2) % rest.length;
+    seq.push(rest.splice(pick, 1)[0]);
+  }
+  return seq;
+}
+
 const cyberStars = Array.from({ length: 90 }, (_, i) => ({
   x: ((i * 197) % 1000) / 1000,
   y: ((i * 313) % 450) / 1000,
@@ -882,6 +1429,14 @@ const cyberRightRidge = [
   [0.53, 0.0], [0.57, -0.03], [0.64, -0.09], [0.71, -0.04],
   [0.79, -0.14], [0.87, -0.06], [0.94, -0.10], [1.0, 0.0],
 ];
+const cyberCityTowers = Array.from({ length: 32 }, (_, i) => {
+  const leftSide = i < 16;
+  const localIdx = leftSide ? i : i - 16;
+  const xFrac = leftSide ? (0.015 + localIdx * 0.027) : (0.555 + localIdx * 0.027);
+  const hFrac = 0.05 + ((i * 37) % 12) * 0.011;
+  const wFrac = 0.021 + (i % 3) * 0.005;
+  return { xFrac, wFrac, hFrac, spire: i % 4 === 1, cols: 2 + (i % 2), rows: 4 + (i % 5), seed: i };
+});
 const Z_FAR = 7.8;
 const Z_NEAR = 2.2;
 const RAW_Y0 = 1.0 / Z_FAR;
@@ -901,11 +1456,257 @@ function projectCyber(t, w, h, nodHorizon, nodStrike) {
   return { y, halfW, cx: w / 2, scale: Z_NEAR / z, z };
 }
 
-function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMotion) {
+function drawStageBackdrop(ctx, variant, w, h, horizonY, now, beat, glowPulse, intensity, theme, reducedMotion, alpha = 1) {
+  if (alpha <= 0.01) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  if (variant === 0) {
+    // Segmented Horizon Sun & Low-Poly Twin Ridges
+    const sunX = w / 2;
+    const sunY = horizonY;
+    const sunR = Math.min(w, h) * (0.12 + intensity * 0.025) + glowPulse * (2.5 + intensity * 4);
+    const sunGlow = ctx.createRadialGradient(sunX, sunY, sunR * 0.2, sunX, sunY, sunR * (2.8 + intensity * 0.8));
+    sunGlow.addColorStop(0, `rgba(${theme.primaryRgb}, ${0.32 + glowPulse * 0.14 + intensity * 0.14})`);
+    sunGlow.addColorStop(0.38, `rgba(${theme.secondaryRgb}, ${0.20 + intensity * 0.12})`);
+    sunGlow.addColorStop(0.7, `rgba(${theme.accentRgb}, ${0.08 + intensity * 0.08})`);
+    sunGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = sunGlow;
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, sunR * (2.8 + intensity * 0.8), 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, sunR, Math.PI, 0);
+    ctx.closePath();
+    ctx.clip();
+    const sunGrad = ctx.createLinearGradient(0, sunY - sunR, 0, sunY);
+    sunGrad.addColorStop(0, theme.sunTop);
+    sunGrad.addColorStop(0.45, theme.sunMid);
+    sunGrad.addColorStop(1, theme.sunBot);
+    ctx.fillStyle = sunGrad;
+    ctx.fillRect(sunX - sunR, sunY - sunR, sunR * 2, sunR);
+    ctx.fillStyle = theme.skyHorizon;
+    for (let s = 1; s <= 4; s++) {
+      const sliceY = sunY - s * (sunR * 0.16);
+      ctx.fillRect(sunX - sunR, sliceY, sunR * 2, 1.5 + (4 - s) * 0.9);
+    }
+    ctx.restore();
+
+    for (const ridge of [cyberLeftRidge, cyberRightRidge]) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(ridge[0][0] * w, horizonY);
+      for (const [rx, ry] of ridge) ctx.lineTo(rx * w, horizonY + ry * h);
+      ctx.closePath();
+      const mGrad = ctx.createLinearGradient(0, horizonY - h * 0.14, 0, horizonY);
+      mGrad.addColorStop(0, theme.mountainTop);
+      mGrad.addColorStop(1, theme.skyTop);
+      ctx.fillStyle = mGrad;
+      ctx.fill();
+      ctx.shadowColor = theme.mountainEdge;
+      ctx.shadowBlur = 10 + glowPulse * 7 + intensity * 10;
+      ctx.strokeStyle = `rgba(${theme.primaryRgb}, ${0.42 + glowPulse * 0.22 + intensity * 0.22})`;
+      ctx.lineWidth = 1.6 + intensity * 0.8;
+      ctx.stroke();
+      ctx.restore();
+    }
+  } else if (variant === 1) {
+    // Neon Megacity Skyline + Lit Windows + Broadcast Spires
+    const horizonGlow = ctx.createRadialGradient(w / 2, horizonY, 10, w / 2, horizonY, w * 0.55);
+    horizonGlow.addColorStop(0, `rgba(${theme.secondaryRgb}, ${0.26 + intensity * 0.22})`);
+    horizonGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = horizonGlow;
+    ctx.fillRect(0, 0, w, horizonY + 12);
+
+    for (const tower of cyberCityTowers) {
+      const tx = tower.xFrac * w;
+      const tw = tower.wFrac * w;
+      const th = tower.hFrac * h * (0.9 + glowPulse * 0.04 + intensity * 0.15);
+      const ty = horizonY - th;
+      const bGrad = ctx.createLinearGradient(0, ty, 0, horizonY);
+      bGrad.addColorStop(0, theme.mountainTop);
+      bGrad.addColorStop(1, theme.skyTop);
+      ctx.fillStyle = bGrad;
+      ctx.fillRect(tx, ty, tw, th);
+      ctx.strokeStyle = `rgba(${tower.seed % 2 === 0 ? theme.primaryRgb : theme.secondaryRgb}, ${0.25 + intensity * 0.35})`;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(tx, ty, tw, th);
+
+      if (tower.spire) {
+        ctx.strokeStyle = `rgba(${theme.accentRgb}, ${0.45 + glowPulse * 0.4})`;
+        ctx.beginPath();
+        ctx.moveTo(tx + tw * 0.5, ty);
+        ctx.lineTo(tx + tw * 0.5, ty - h * 0.035);
+        ctx.stroke();
+        ctx.fillStyle = `rgba(${theme.accentRgb}, ${0.55 + glowPulse * 0.45})`;
+        ctx.beginPath();
+        ctx.arc(tx + tw * 0.5, ty - h * 0.035, 2 + intensity * 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const padX = tw * 0.22;
+      const cellW = Math.max(2, (tw - padX * 2) / tower.cols - 2);
+      const cellH = Math.max(2, (th * 0.72) / tower.rows - 3);
+      for (let r = 0; r < tower.rows; r++) {
+        for (let c = 0; c < tower.cols; c++) {
+          const litSeed = (tower.seed * 13 + r * 7 + c * 11) % 10;
+          if (litSeed > 4 + Math.floor(intensity * 5)) continue;
+          const pulseLit = 0.28 + 0.5 * ((litSeed % 3) * 0.3 + glowPulse * 0.45 + intensity * 0.25);
+          ctx.fillStyle = litSeed % 3 === 0
+            ? `rgba(${theme.accentRgb}, ${pulseLit})`
+            : `rgba(${theme.primaryRgb}, ${pulseLit})`;
+          ctx.fillRect(tx + padX + c * (cellW + 2), ty + 5 + r * (cellH + 3), cellW, cellH);
+        }
+      }
+    }
+  } else if (variant === 2) {
+    // Cosmic Nebula & Rotating Orbital Warp Portal
+    const cx = w / 2;
+    const cy = horizonY - h * 0.02;
+    const nebOffsets = [
+      { ox: -w * 0.22, oy: -h * 0.08, r: w * 0.28, rgb: theme.primaryRgb },
+      { ox: w * 0.24, oy: -h * 0.1, r: w * 0.30, rgb: theme.secondaryRgb },
+      { ox: 0, oy: -h * 0.02, r: w * 0.22, rgb: theme.accentRgb },
+    ];
+    for (const neb of nebOffsets) {
+      const driftX = reducedMotion ? 0 : Math.sin(now * 0.4 + neb.ox) * 18;
+      const nGrad = ctx.createRadialGradient(cx + neb.ox + driftX, cy + neb.oy, 4, cx + neb.ox + driftX, cy + neb.oy, neb.r);
+      nGrad.addColorStop(0, `rgba(${neb.rgb}, ${0.22 + intensity * 0.22 + glowPulse * 0.08})`);
+      nGrad.addColorStop(0.55, `rgba(${neb.rgb}, ${0.07 + intensity * 0.09})`);
+      nGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = nGrad;
+      ctx.beginPath();
+      ctx.arc(cx + neb.ox + driftX, cy + neb.oy, neb.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const baseR = Math.min(w, h) * 0.16;
+    const spinBase = reducedMotion ? 0 : now * (0.45 + intensity * 1.1);
+    for (let ring = 0; ring < 3; ring++) {
+      const rr = baseR * (0.68 + ring * 0.38) + glowPulse * (3 + intensity * 6);
+      const dir = ring % 2 === 0 ? 1 : -1;
+      const rot = spinBase * dir * (1 - ring * 0.18) + ring * 0.9;
+      ctx.save();
+      ctx.strokeStyle = ring === 1 ? `rgba(${theme.secondaryRgb}, ${0.55 + intensity * 0.35})` : `rgba(${theme.primaryRgb}, ${0.6 + intensity * 0.35})`;
+      ctx.shadowColor = ring === 1 ? theme.secondary : theme.primary;
+      ctx.shadowBlur = 10 + intensity * 12;
+      ctx.lineWidth = 2.2 - ring * 0.35 + intensity * 1.1;
+      for (let seg = 0; seg < 3; seg++) {
+        const startA = Math.PI + rot * 0.4 + seg * (Math.PI * 0.38);
+        ctx.beginPath();
+        ctx.arc(cx, horizonY, rr, startA, startA + 0.72);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  } else if (variant === 3) {
+    // Twin Plasma Pyramids & Floating Monoliths
+    const pyramids = [
+      { cx: w * 0.22, baseW: w * 0.26, height: h * (0.19 + intensity * 0.03), rgb: theme.primaryRgb, edge: theme.primary },
+      { cx: w * 0.78, baseW: w * 0.26, height: h * (0.19 + intensity * 0.03), rgb: theme.secondaryRgb, edge: theme.secondary },
+      { cx: w * 0.08, baseW: w * 0.14, height: h * 0.11, rgb: theme.accentRgb, edge: theme.accent },
+      { cx: w * 0.92, baseW: w * 0.14, height: h * 0.11, rgb: theme.accentRgb, edge: theme.accent },
+    ];
+    for (const pyr of pyramids) {
+      const topY = horizonY - pyr.height;
+      const pGrad = ctx.createLinearGradient(0, topY, 0, horizonY);
+      pGrad.addColorStop(0, `rgba(${pyr.rgb}, ${0.38 + glowPulse * 0.2 + intensity * 0.25})`);
+      pGrad.addColorStop(1, theme.skyTop);
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pyr.cx - pyr.baseW * 0.5, horizonY);
+      ctx.lineTo(pyr.cx, topY);
+      ctx.lineTo(pyr.cx + pyr.baseW * 0.5, horizonY);
+      ctx.closePath();
+      ctx.fillStyle = pGrad;
+      ctx.fill();
+      ctx.shadowColor = pyr.edge;
+      ctx.shadowBlur = 12 + intensity * 12;
+      ctx.strokeStyle = `rgba(${pyr.rgb}, ${0.65 + intensity * 0.3})`;
+      ctx.lineWidth = 1.8 + intensity * 0.8;
+      ctx.stroke();
+      // Facet rib
+      ctx.beginPath();
+      ctx.moveTo(pyr.cx, topY);
+      ctx.lineTo(pyr.cx + pyr.baseW * 0.08, horizonY);
+      ctx.stroke();
+      ctx.restore();
+    }
+    // Levitating diamond monoliths
+    for (const side of [-1, 1]) {
+      const bob = reducedMotion ? 0 : Math.sin(now * 2.1 + side) * 6;
+      const mx = w / 2 + side * w * 0.14;
+      const my = horizonY - h * 0.13 + bob;
+      const mh = h * 0.045;
+      const mw = mh * 0.45;
+      ctx.save();
+      ctx.fillStyle = `rgba(${theme.accentRgb}, ${0.42 + glowPulse * 0.35 + intensity * 0.2})`;
+      ctx.strokeStyle = theme.accent;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(mx, my - mh);
+      ctx.lineTo(mx + mw, my);
+      ctx.lineTo(mx, my + mh);
+      ctx.lineTo(mx - mw, my);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  } else {
+    // Variant 4: Aurora Borealis & Laser Cathedral Trusses
+    const ribbons = [
+      { yBase: horizonY * 0.38, amp: h * 0.038, freq: 2.3, rgb: theme.primaryRgb, speed: 0.9 },
+      { yBase: horizonY * 0.56, amp: h * 0.044, freq: 3.1, rgb: theme.accentRgb, speed: -1.2 },
+      { yBase: horizonY * 0.72, amp: h * 0.032, freq: 1.9, rgb: theme.secondaryRgb, speed: 0.7 },
+    ];
+    for (const rb of ribbons) {
+      const aurGrad = ctx.createLinearGradient(0, rb.yBase - h * 0.11, 0, rb.yBase + h * 0.04);
+      aurGrad.addColorStop(0, "rgba(0, 0, 0, 0)");
+      aurGrad.addColorStop(0.55, `rgba(${rb.rgb}, ${0.18 + intensity * 0.25 + glowPulse * 0.1})`);
+      aurGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = aurGrad;
+      ctx.beginPath();
+      ctx.moveTo(0, rb.yBase + h * 0.05);
+      for (let x = 0; x <= w; x += Math.max(24, w / 28)) {
+        const wave = Math.sin((x / w) * Math.PI * rb.freq + (reducedMotion ? 0 : now * rb.speed)) * rb.amp;
+        ctx.lineTo(x, rb.yBase - h * 0.07 + wave);
+      }
+      ctx.lineTo(w, rb.yBase + h * 0.05);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // Geometric cathedral trusses framing left and right sky
+    ctx.save();
+    ctx.strokeStyle = `rgba(${theme.primaryRgb}, ${0.32 + intensity * 0.42})`;
+    ctx.lineWidth = 1.6 + intensity * 0.9;
+    for (let arch = 1; arch <= 4; arch++) {
+      const span = w * (0.12 + arch * 0.095);
+      const topH = horizonY * (0.18 + (4 - arch) * 0.16);
+      ctx.beginPath();
+      ctx.moveTo(w / 2 - span, horizonY);
+      ctx.lineTo(w / 2 - span * 0.48, topH);
+      ctx.lineTo(w / 2 + span * 0.48, topH);
+      ctx.lineTo(w / 2 + span, horizonY);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMotion, highwayAlpha = 1) {
   const { ctx, lanes, positions, notes } = run;
+  const theme = run.stageTheme || STAGE_GENRE_THEMES.defaultCyber;
+  const fx = run.stageFx;
   const laneColors = positions.map(pos => cyberLaneColors[pos]);
-  const beat = Math.max(0, time) / beatSec;
-  const beatFrac = beat - Math.floor(beat);
+  const safeBeatSec = beatSec || 0.5;
+  const beat = Math.max(0, time) / safeBeatSec;
+  const beatIdx = Math.floor(beat);
+  const beatFrac = beat - beatIdx;
   const smoothNod = (1 - Math.cos(beatFrac * Math.PI * 2)) * 0.5;
   const glowPulse = 0.5 + 0.5 * Math.cos(beatFrac * Math.PI * 2);
   const groove = run.groove && !reducedMotion;
@@ -914,93 +1715,224 @@ function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMot
   const horizonY = h * 0.27 + nodHorizon;
   const specialActive = Boolean(run.training?.assists.permanentSpecial) || run.streak >= 30;
 
-  // 1. Sky & Horizon Glow
-  const skyGrad = ctx.createLinearGradient(0, 0, 0, horizonY + 24);
-  skyGrad.addColorStop(0, "#090F13");
-  skyGrad.addColorStop(0.5, "#101726");
-  skyGrad.addColorStop(0.84, "#1C1A36");
-  skyGrad.addColorStop(1, "#2A1F3D");
+  // Compute Audio + Musical Progression Intensity (0..1)
+  const spec = run.spectrum;
+  let bassSum = 0;
+  let midSum = 0;
+  let highSum = 0;
+  if (spec && spec.length) {
+    const len = spec.length;
+    const bassEnd = Math.max(2, Math.floor(len * 0.16));
+    const midEnd = Math.max(bassEnd + 2, Math.floor(len * 0.48));
+    for (let k = 0; k < bassEnd; k++) bassSum += spec[k];
+    for (let k = bassEnd; k < midEnd; k++) midSum += spec[k];
+    for (let k = midEnd; k < len; k++) highSum += spec[k];
+    bassSum /= bassEnd * 255;
+    midSum /= Math.max(1, midEnd - bassEnd) * 255;
+    highSum /= Math.max(1, len - midEnd) * 255;
+  }
+  const hasAudioEnergy = bassSum + midSum + highSum > 0.08;
+  // Upcoming note density fallback / reinforcement for MIDI & YouTube tracks
+  let localNoteCount = 0;
+  for (let ni = run.nextPending || 0; ni < notes.length; ni++) {
+    const nt = notes[ni].time;
+    if (nt > time + 1.35) break;
+    if (nt >= time - 0.15) localNoteCount++;
+  }
+  const densityFactor = Math.min(1, localNoteCount / 7);
+  const songProgress = Math.max(0, Math.min(1, time / Math.max(1, run.length)));
+  const streakFactor = Math.min(1, run.streak / 35);
+  const liveBass = hasAudioEnergy ? bassSum : Math.min(1, densityFactor * 0.55 + (run.hitBurst || 0) * 0.55);
+  const liveMid = hasAudioEnergy ? midSum : Math.min(1, densityFactor * 0.65 + glowPulse * 0.25);
+  const liveHigh = hasAudioEnergy ? highSum : Math.min(1, (run.hitBurst || 0) * 0.75 + streakFactor * 0.3);
+  const rawIntensity = Math.min(1,
+    0.10
+    + songProgress * 0.36
+    + streakFactor * 0.26
+    + (liveBass * 0.55 + liveMid * 0.45) * 0.26
+    + (specialActive ? 0.22 : 0)
+  );
+  if (fx) {
+    fx.bass += (liveBass - fx.bass) * 0.24;
+    fx.mid += (liveMid - fx.mid) * 0.20;
+    fx.high += (liveHigh - fx.high) * 0.22;
+    fx.intensity += (rawIntensity - fx.intensity) * 0.06;
+    fx.milestoneFlash = Math.max(0, fx.milestoneFlash * 0.91 - 0.01);
+    if (!reducedMotion && time >= 0 && beatIdx !== fx.lastBeatIndex) {
+      fx.lastBeatIndex = beatIdx;
+      if (fx.intensity > 0.30 && (beatIdx % 2 === 0 || fx.bass > 0.52 || specialActive)) {
+        fx.skyWaves.push({
+          r: 0.04,
+          alpha: Math.min(0.85, 0.28 + fx.intensity * 0.42),
+          speed: 0.012 + fx.intensity * 0.014,
+          color: beatIdx % 4 === 0 ? theme.accentRgb : theme.primaryRgb,
+        });
+        if (fx.skyWaves.length > 10) fx.skyWaves.shift();
+      }
+    }
+  }
+  const intensity = fx ? fx.intensity : rawIntensity;
+  const bassEnergy = fx ? fx.bass : liveBass;
+
+  // 1. Genre Sky Gradient + Reactive Warp Starfield
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, horizonY + 28);
+  skyGrad.addColorStop(0, theme.skyTop);
+  skyGrad.addColorStop(0.5, theme.skyMid);
+  skyGrad.addColorStop(1, theme.skyHorizon);
   ctx.fillStyle = skyGrad;
   ctx.fillRect(0, 0, w, h);
 
-  for (const s of cyberStars) {
-    ctx.fillStyle = `rgba(221, 227, 233, ${s.alpha * (0.7 + 0.3 * glowPulse)})`;
-    ctx.fillRect(s.x * w, s.y * h, s.r, s.r);
+  if (fx?.warpStars && intensity > 0.22 && !reducedMotion) {
+    const warpSpeed = 0.004 + intensity * 0.017 + bassEnergy * 0.01;
+    const cx = w / 2;
+    const cy = horizonY;
+    const maxDim = Math.max(w, h) * 0.65;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    for (const star of fx.warpStars) {
+      star.dist += warpSpeed * star.speed;
+      if (star.dist > 1.05) star.dist = 0.04 + (star.dist % 0.12);
+      const x1 = cx + Math.cos(star.angle) * star.dist * maxDim;
+      const y1 = cy + Math.sin(star.angle) * star.dist * (horizonY * 1.15);
+      if (y1 > horizonY + 10 || y1 < -10 || x1 < -20 || x1 > w + 20) continue;
+      const streakLen = Math.max(1.5, star.dist * (4 + intensity * 26));
+      const x0 = cx + Math.cos(star.angle) * Math.max(0.01, star.dist - streakLen / maxDim) * maxDim;
+      const y0 = cy + Math.sin(star.angle) * Math.max(0.01, star.dist - streakLen / maxDim) * (horizonY * 1.15);
+      ctx.strokeStyle = `rgba(${star.size > 1.3 ? theme.primaryRgb : "235, 244, 255"}, ${star.alpha * Math.min(1, 0.35 + intensity * 0.65)})`;
+      ctx.lineWidth = star.size;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+    }
+    ctx.restore();
+  } else {
+    for (const s of cyberStars) {
+      ctx.fillStyle = `rgba(221, 227, 233, ${s.alpha * (0.7 + 0.3 * glowPulse)})`;
+      ctx.fillRect(s.x * w, s.y * h, s.r, s.r);
+    }
   }
 
-  // Segmented Neon Sun
-  const sunX = w / 2;
-  const sunY = horizonY;
-  const sunR = Math.min(w, h) * 0.125 + glowPulse * 2.5;
-  const sunGlow = ctx.createRadialGradient(sunX, sunY, sunR * 0.2, sunX, sunY, sunR * 2.9);
-  sunGlow.addColorStop(0, `rgba(86, 214, 232, ${0.32 + glowPulse * 0.12})`);
-  sunGlow.addColorStop(0.35, "rgba(155, 130, 243, 0.22)");
-  sunGlow.addColorStop(0.65, "rgba(232, 100, 66, 0.10)");
-  sunGlow.addColorStop(1, "rgba(14, 20, 24, 0)");
-  ctx.fillStyle = sunGlow;
-  ctx.beginPath();
-  ctx.arc(sunX, sunY, sunR * 2.9, 0, Math.PI * 2);
-  ctx.fill();
+  // 1b. Evolving Multi-Variation Stage Backdrop (crossfades cleanly through 4 variations per song)
+  const seq = run.stageSequence || [0, 1, 2, 3];
+  const actSpan = seq.length;
+  const scaledAct = Math.min(actSpan - 0.0001, Math.max(0, songProgress) * actSpan);
+  const actIdx = Math.floor(scaledAct);
+  const actFrac = scaledAct - actIdx;
+  const blendStart = 0.84;
+  if (actIdx < actSpan - 1 && actFrac > blendStart) {
+    const tMix = (actFrac - blendStart) / (1 - blendStart);
+    const smoothMix = tMix * tMix * (3 - 2 * tMix);
+    drawStageBackdrop(ctx, seq[actIdx], w, h, horizonY, now, beat, glowPulse, intensity, theme, reducedMotion, 1 - smoothMix);
+    drawStageBackdrop(ctx, seq[actIdx + 1], w, h, horizonY, now, beat, glowPulse, intensity, theme, reducedMotion, smoothMix);
+  } else {
+    drawStageBackdrop(ctx, seq[actIdx], w, h, horizonY, now, beat, glowPulse, intensity, theme, reducedMotion, 1);
+  }
 
+  // 1c. Sky Beat-Triggered Pulse Rings & Milestone Shockwaves
+  if (fx?.skyWaves?.length) {
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const maxRingW = w * 0.62;
+    for (let i = fx.skyWaves.length - 1; i >= 0; i--) {
+      const wave = fx.skyWaves[i];
+      wave.r += reducedMotion ? 0.025 : wave.speed;
+      wave.alpha -= 0.022;
+      if (wave.alpha <= 0 || wave.r > 1.2) {
+        fx.skyWaves.splice(i, 1);
+        continue;
+      }
+      const rx = wave.r * maxRingW;
+      const ry = wave.r * horizonY * 1.45;
+      ctx.strokeStyle = `rgba(${wave.color}, ${wave.alpha})`;
+      ctx.lineWidth = 1.8 + intensity * 2;
+      ctx.beginPath();
+      ctx.ellipse(w / 2, horizonY, rx, ry, 0, Math.PI, 0);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 1d. Full-Horizon Audio Spectrum Cathedral (expands across center during breaks when highway hides)
+  const specHorizonBars = 34;
   ctx.save();
-  ctx.beginPath();
-  ctx.arc(sunX, sunY, sunR, Math.PI, 0);
-  ctx.closePath();
-  ctx.clip();
-  const sunGrad = ctx.createLinearGradient(0, sunY - sunR, 0, sunY);
-  sunGrad.addColorStop(0, "#F7FFE0");
-  sunGrad.addColorStop(0.45, "#56D6E8");
-  sunGrad.addColorStop(0.78, "#9B82F3");
-  sunGrad.addColorStop(1, "#E86442");
-  ctx.fillStyle = sunGrad;
-  ctx.fillRect(sunX - sunR, sunY - sunR, sunR * 2, sunR);
-  ctx.fillStyle = "#16162B";
-  for (let s = 1; s <= 4; s++) {
-    const sliceY = sunY - s * (sunR * 0.16);
-    ctx.fillRect(sunX - sunR, sliceY, sunR * 2, 1.5 + (4 - s) * 0.9);
+  ctx.globalCompositeOperation = "lighter";
+  const centerGap = w * 0.07 * Math.max(0, Math.min(1, highwayAlpha));
+  const spanWidth = w * 0.40 + (w * 0.07 - centerGap);
+  for (let b = 0; b < specHorizonBars; b++) {
+    const frac = (b + 0.5) / specHorizonBars;
+    const binIdx = spec?.length ? Math.min(spec.length - 1, Math.floor(frac * Math.min(spec.length, 30))) : 0;
+    const mag = hasAudioEnergy && spec
+      ? (spec[binIdx] / 255) ** 1.35
+      : Math.min(1, 0.14 + Math.abs(Math.sin(beat * 2.1 + b * 0.48)) * (0.25 + densityFactor * 0.55) + (run.hitBurst || 0) * 0.35);
+    const barHeight = (4 + mag * (h * (0.065 + intensity * 0.075))) * (0.65 + intensity * 0.6);
+    const offsetX = centerGap + frac * spanWidth;
+    const barW = Math.max(3, (spanWidth * 0.9) / specHorizonBars - 2);
+    const hGrad = ctx.createLinearGradient(0, horizonY - barHeight, 0, horizonY);
+    hGrad.addColorStop(0, `rgba(${b % 3 === 0 ? theme.accentRgb : theme.primaryRgb}, ${0.35 + intensity * 0.45})`);
+    hGrad.addColorStop(1, `rgba(${theme.secondaryRgb}, 0.06)`);
+    ctx.fillStyle = hGrad;
+    ctx.fillRect(w / 2 - offsetX - barW, horizonY - barHeight, barW, barHeight);
+    ctx.fillRect(w / 2 + offsetX, horizonY - barHeight, barW, barHeight);
   }
   ctx.restore();
 
-  // Low-Poly Cyberpunk Mountains
-  for (const ridge of [cyberLeftRidge, cyberRightRidge]) {
+  // 1e. Escalating Stage Spotlights & Scanning Concert Lasers
+  if (intensity > 0.10) {
+    const beamPairs = intensity > 0.68 || specialActive ? 3 : intensity > 0.38 ? 2 : 1;
     ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(ridge[0][0] * w, horizonY);
-    for (const [rx, ry] of ridge) ctx.lineTo(rx * w, horizonY + ry * h);
-    ctx.closePath();
-    const mGrad = ctx.createLinearGradient(0, horizonY - h * 0.14, 0, horizonY);
-    mGrad.addColorStop(0, "#191E30");
-    mGrad.addColorStop(1, "#090F13");
-    ctx.fillStyle = mGrad;
-    ctx.fill();
-    ctx.shadowColor = "#56D6E8";
-    ctx.shadowBlur = 10 + glowPulse * 6;
-    ctx.strokeStyle = `rgba(86, 214, 232, ${0.42 + glowPulse * 0.22})`;
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
+    ctx.globalCompositeOperation = "lighter";
+    for (let pair = 0; pair < beamPairs; pair++) {
+      const originOffsetX = w * (0.08 + pair * 0.11);
+      const sweep = reducedMotion ? 0 : Math.sin(now * (0.85 + pair * 0.45 + intensity * 1.1) + pair * 1.7) * (0.28 + intensity * 0.25);
+      const beamAlpha = Math.min(0.32, (0.06 + intensity * 0.18 + bassEnergy * 0.09) * (pair === 2 ? 0.85 : 1));
+      const colorRgb = pair === 0 ? theme.primaryRgb : pair === 1 ? theme.secondaryRgb : theme.accentRgb;
+      for (const side of [-1, 1]) {
+        const bx = w / 2 + side * originOffsetX;
+        const by = horizonY + 2;
+        const angle = -Math.PI / 2 + side * (0.22 + pair * 0.16) + sweep * side;
+        const len = Math.max(w, h) * 0.95;
+        const spread = 0.055 + (pair === 0 ? 0.04 : 0.02);
+        const lx1 = bx + Math.cos(angle - spread) * len;
+        const ly1 = by + Math.sin(angle - spread) * len;
+        const lx2 = bx + Math.cos(angle + spread) * len;
+        const ly2 = by + Math.sin(angle + spread) * len;
+        const bGrad = ctx.createLinearGradient(bx, by, (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
+        bGrad.addColorStop(0, `rgba(${colorRgb}, ${beamAlpha})`);
+        bGrad.addColorStop(0.65, `rgba(${colorRgb}, ${beamAlpha * 0.28})`);
+        bGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+        ctx.fillStyle = bGrad;
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(lx1, ly1);
+        ctx.lineTo(lx2, ly2);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
     ctx.restore();
   }
 
   // 2. Ground Plane & Perspective Grid
   const groundGrad = ctx.createLinearGradient(0, horizonY, 0, h);
-  groundGrad.addColorStop(0, "#121324");
-  groundGrad.addColorStop(0.28, "#0E1418");
-  groundGrad.addColorStop(1, "#090F13");
+  groundGrad.addColorStop(0, theme.groundTop);
+  groundGrad.addColorStop(0.32, theme.skyTop);
+  groundGrad.addColorStop(1, theme.groundBot);
   ctx.fillStyle = groundGrad;
   ctx.fillRect(0, horizonY, w, h - horizonY);
 
   ctx.save();
-  ctx.shadowColor = "#56D6E8";
-  ctx.shadowBlur = 14 + glowPulse * 6;
-  ctx.strokeStyle = `rgba(86, 214, 232, ${0.55 + glowPulse * 0.25})`;
-  ctx.lineWidth = 2;
+  ctx.shadowColor = theme.primary;
+  ctx.shadowBlur = 14 + glowPulse * 7 + intensity * 10;
+  ctx.strokeStyle = `rgba(${theme.primaryRgb}, ${0.55 + glowPulse * 0.25 + intensity * 0.2})`;
+  ctx.lineWidth = 2 + intensity * 0.8;
   ctx.beginPath();
   ctx.moveTo(0, horizonY);
   ctx.lineTo(w, horizonY);
   ctx.stroke();
   ctx.restore();
 
-  ctx.strokeStyle = `rgba(155, 130, 243, ${0.18 + glowPulse * 0.10})`;
+  ctx.strokeStyle = `rgba(${theme.gridRgb}, ${0.18 + glowPulse * 0.10 + intensity * 0.16})`;
   ctx.lineWidth = 1;
   for (let i = -16; i <= 16; i++) {
     ctx.beginPath();
@@ -1011,26 +1943,29 @@ function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMot
   for (let g = 0; g < 18; g++) {
     const t = (g + beatFrac) / 18;
     const gy = horizonY + (h - horizonY) * Math.pow(t, 2.1);
-    ctx.strokeStyle = `rgba(86, 214, 232, ${(0.08 + t * 0.20) * (0.85 + glowPulse * 0.25)})`;
+    ctx.strokeStyle = `rgba(${theme.primaryRgb}, ${(0.08 + t * (0.20 + intensity * 0.18)) * (0.85 + glowPulse * 0.25)})`;
     ctx.beginPath();
     ctx.moveTo(0, gy);
     ctx.lineTo(w, gy);
     ctx.stroke();
   }
 
-  // 3. Elevated 3D Curved Highway Deck
-  const SEGMENTS = 24;
+  // 3–6. Elevated 3D Curved Highway Deck, Equalizers, Receptors & Notes (fades away cleanly during breaks)
+  const strikeP = projectCyber(1.0, w, h, nodHorizon, nodStrike);
+  const renderHighwayDeck = targetCtx => {
+    const ctx = targetCtx;
+    const SEGMENTS = 24;
   const deckPts = [];
   for (let s = 0; s <= SEGMENTS; s++) {
     deckPts.push(projectCyber(0.02 + (s / SEGMENTS) * 1.16, w, h, nodHorizon, nodStrike));
   }
   const topP = deckPts[0];
   const botP = deckPts[deckPts.length - 1];
-  const railColor = specialActive ? "#56D6E8" : "#B8F146";
+  const railColor = specialActive ? theme.accent : theme.primary;
 
   const underGlow = ctx.createLinearGradient(0, topP.y, 0, botP.y);
-  underGlow.addColorStop(0, "rgba(86, 214, 232, 0.04)");
-  underGlow.addColorStop(1, specialActive ? "rgba(86, 214, 232, 0.22)" : "rgba(184, 241, 70, 0.18)");
+  underGlow.addColorStop(0, `rgba(${theme.primaryRgb}, 0.05)`);
+  underGlow.addColorStop(1, specialActive ? `rgba(${theme.accentRgb}, 0.28)` : `rgba(${theme.primaryRgb}, ${0.16 + intensity * 0.12})`);
   ctx.fillStyle = underGlow;
   ctx.beginPath();
   for (let s = 0; s <= SEGMENTS; s++) {
@@ -1073,7 +2008,7 @@ function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMot
   }
   for (let s = SEGMENTS; s >= 0; s--) ctx.lineTo(deckPts[s].cx + deckPts[s].halfW, deckPts[s].y);
   ctx.closePath();
-  ctx.fillStyle = "rgba(9, 15, 19, 0.92)";
+  ctx.fillStyle = "rgba(9, 15, 19, 0.93)";
   ctx.fill();
   ctx.clip();
 
@@ -1109,12 +2044,12 @@ function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMot
     ctx.stroke();
   }
 
-  for (let b = Math.max(0, Math.ceil((time - 0.22) / beatSec)); b * beatSec <= time + scrollTime; b++) {
-    const t = 1.0 - (b * beatSec - time) / scrollTime;
+  for (let b = Math.max(0, Math.ceil((time - 0.22) / safeBeatSec)); b * safeBeatSec <= time + scrollTime; b++) {
+    const t = 1.0 - (b * safeBeatSec - time) / scrollTime;
     if (t < 0.02 || t > 1.18) continue;
     const p = projectCyber(t, w, h, nodHorizon, nodStrike);
     const isMeasure = b % 4 === 0;
-    ctx.strokeStyle = isMeasure ? "rgba(221, 227, 233, 0.50)" : "rgba(86, 214, 232, 0.22)";
+    ctx.strokeStyle = isMeasure ? "rgba(221, 227, 233, 0.50)" : `rgba(${theme.primaryRgb}, 0.22)`;
     ctx.lineWidth = isMeasure ? 2 : 1.2;
     ctx.beginPath();
     ctx.moveTo(p.cx - p.halfW, p.y);
@@ -1123,41 +2058,40 @@ function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMot
   }
   ctx.restore();
 
-  // 4. Side Equalizer Pillars (synced to AnalyserNode, with hit-burst fallback) + Curved Neon Outer Rails
+  // 4. Side Equalizer Pillars (synced to AnalyserNode + genre theme) + Curved Neon Outer Rails
   ctx.save();
   ctx.globalCompositeOperation = "lighter";
   const eqCount = 24;
-  const spec = run.spectrum;
   let specEnergy = 0;
   if (spec) {
     for (let k = 0; k < Math.min(spec.length, 32); k++) specEnergy += spec[k];
   }
-  const hasAudioEnergy = specEnergy > 120;
+  const hasSpecEnergy = specEnergy > 120;
   for (let i = 0; i < eqCount; i++) {
     const t = 0.14 + (i / eqCount) * 0.90;
     const p = projectCyber(t, w, h, nodHorizon, nodStrike);
     let wave;
-    if (hasAudioEnergy && spec) {
+    if (hasSpecEnergy && spec) {
       const bin = Math.min(spec.length - 1, Math.floor((i / eqCount) * Math.min(spec.length, 28)));
       wave = (spec[bin] / 255) ** 1.35 * 1.15 + glowPulse * 0.1;
     } else {
       const burst = (run.hitBurst || 0) * (0.65 + 0.35 * Math.abs(Math.sin(now * 18 + i * 0.6)));
-      const idle = Math.abs(Math.sin(beat * 2.2 + i * 0.45)) * 0.18;
-      wave = Math.min(1.2, idle + burst);
+      const idle = Math.abs(Math.sin(beat * 2.2 + i * 0.45)) * (0.18 + intensity * 0.32);
+      wave = Math.min(1.25, idle + burst);
     }
-    const barH = (14 + wave * 92) * p.scale;
+    const barH = (14 + wave * (88 + intensity * 38)) * p.scale;
     const barW = Math.max(4, 11 * p.scale);
     const gap = 7 * p.scale;
     const barGrad = ctx.createLinearGradient(0, p.y - barH, 0, p.y);
-    barGrad.addColorStop(0, i % 3 === 0 ? "#B8F146" : "#F7FFE0");
-    barGrad.addColorStop(0.35, "#56D6E8");
-    barGrad.addColorStop(1, "rgba(155, 130, 243, 0.12)");
-    ctx.shadowColor = i % 3 === 0 ? "#B8F146" : "#56D6E8";
+    barGrad.addColorStop(0, i % 3 === 0 ? theme.accent : theme.sunTop);
+    barGrad.addColorStop(0.35, theme.primary);
+    barGrad.addColorStop(1, `rgba(${theme.secondaryRgb}, 0.14)`);
+    ctx.shadowColor = i % 3 === 0 ? theme.accent : theme.primary;
     ctx.shadowBlur = 10 * p.scale;
     ctx.fillStyle = barGrad;
     ctx.fillRect(p.cx - p.halfW - barW - gap, p.y - barH, barW, barH);
     ctx.fillRect(p.cx + p.halfW + gap, p.y - barH, barW, barH);
-    ctx.fillStyle = "#F7FFE0";
+    ctx.fillStyle = theme.sunTop;
     ctx.fillRect(p.cx - p.halfW - barW - gap, p.y - barH, barW, Math.max(1.5, 3 * p.scale));
     ctx.fillRect(p.cx + p.halfW + gap, p.y - barH, barW, Math.max(1.5, 3 * p.scale));
   }
@@ -1165,7 +2099,7 @@ function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMot
 
   ctx.save();
   ctx.shadowColor = railColor;
-  ctx.shadowBlur = 22 + glowPulse * 10;
+  ctx.shadowBlur = 22 + glowPulse * 10 + intensity * 8;
   ctx.strokeStyle = railColor;
   ctx.lineWidth = 4 + glowPulse * 1.2;
   ctx.beginPath();
@@ -1181,7 +2115,7 @@ function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMot
   }
   ctx.stroke();
   ctx.shadowBlur = 6;
-  ctx.strokeStyle = "#F7FFE0";
+  ctx.strokeStyle = theme.sunTop;
   ctx.lineWidth = 1.4;
   ctx.stroke();
   ctx.restore();
@@ -1412,6 +2346,35 @@ function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMot
     ctx.lineTo(xF + hwF, pF.y - hF);
     ctx.stroke();
   }
+  };
+
+  if (highwayAlpha >= 0.99) {
+    renderHighwayDeck(ctx);
+  } else if (highwayAlpha > 0.01) {
+    const scale = Math.min(2, window.devicePixelRatio || 1);
+    const pw = Math.max(1, Math.round(w * scale));
+    const ph = Math.max(1, Math.round(h * scale));
+    let fadeCanvas = run.highwayFadeCanvas;
+    if (!fadeCanvas) {
+      fadeCanvas = document.createElement("canvas");
+      run.highwayFadeCanvas = fadeCanvas;
+    }
+    if (fadeCanvas.width !== pw || fadeCanvas.height !== ph) {
+      fadeCanvas.width = pw;
+      fadeCanvas.height = ph;
+    }
+    const hCtx = fadeCanvas.getContext("2d");
+    hCtx.setTransform(1, 0, 0, 1, 0, 0);
+    hCtx.clearRect(0, 0, pw, ph);
+    hCtx.setTransform(scale, 0, 0, scale, 0, 0);
+    renderHighwayDeck(hCtx);
+    if (w > 0 && h > 0) {
+      ctx.save();
+      ctx.globalAlpha = highwayAlpha;
+      ctx.drawImage(fadeCanvas, 0, 0, w, h);
+      ctx.restore();
+    }
+  }
 
   // 7. Spawn & Render Shockwaves, Particles, and Floating Judgments from real hits/misses
   for (const effect of run.effects) {
@@ -1485,6 +2448,81 @@ function drawCyberpunkHighway(w, h, time, now, beatSec, flare, pulse, reducedMot
     ctx.fillText(fj.text, fj.x, fj.y);
   }
   ctx.globalAlpha = 1;
+
+  // 8. Foreground Screen-Wide Intensity Effects (Embers, Edge Overdrive Vignette & Corner Flares)
+  if (fx && !reducedMotion) {
+    // Rising stage embers along left/right flanks
+    const spawnChance = Math.min(0.85, 0.08 + intensity * 0.62 + (specialActive ? 0.2 : 0));
+    if (fx.embers.length < 56 && Math.random() < spawnChance) {
+      const leftSide = Math.random() < 0.5;
+      const laneEdgeFrac = 0.05 + Math.random() * 0.23;
+      const ex = leftSide ? w * laneEdgeFrac : w * (1 - laneEdgeFrac);
+      const colorRoll = Math.random();
+      fx.embers.push({
+        x: ex,
+        y: h * (0.72 + Math.random() * 0.28),
+        vx: (leftSide ? -1 : 1) * (0.2 + Math.random() * 0.7),
+        vy: -(1.1 + Math.random() * (1.8 + intensity * 2.2)),
+        size: 1.5 + Math.random() * (2.2 + intensity * 1.4),
+        life: 1,
+        decay: 0.01 + Math.random() * 0.012,
+        rgb: colorRoll < 0.5 ? theme.primaryRgb : colorRoll < 0.82 ? theme.secondaryRgb : theme.accentRgb,
+      });
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    for (let i = fx.embers.length - 1; i >= 0; i--) {
+      const em = fx.embers[i];
+      em.x += em.vx + Math.sin(now * 3.5 + i) * 0.35;
+      em.y += em.vy;
+      em.life -= em.decay;
+      if (em.life <= 0 || em.y < -10) {
+        fx.embers.splice(i, 1);
+        continue;
+      }
+      ctx.fillStyle = `rgba(${em.rgb}, ${em.life * (0.45 + intensity * 0.45)})`;
+      ctx.beginPath();
+      ctx.arc(em.x, em.y, em.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Screen-edge reactive aura & overdrive frame glow (leaves central highway clear)
+  const edgeStrength = Math.min(0.62, 0.07 + intensity * 0.24 + bassEnergy * 0.14 + glowPulse * (0.06 + intensity * 0.08) + (specialActive ? 0.11 : 0) + (fx?.milestoneFlash || 0) * 0.24);
+  if (edgeStrength > 0.04) {
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const sideW = Math.min(w * 0.22, 240);
+    const leftEdge = ctx.createLinearGradient(0, 0, sideW, 0);
+    leftEdge.addColorStop(0, `rgba(${theme.primaryRgb}, ${edgeStrength})`);
+    leftEdge.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = leftEdge;
+    ctx.fillRect(0, 0, sideW, h);
+
+    const rightEdge = ctx.createLinearGradient(w, 0, w - sideW, 0);
+    rightEdge.addColorStop(0, `rgba(${theme.secondaryRgb}, ${edgeStrength})`);
+    rightEdge.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = rightEdge;
+    ctx.fillRect(w - sideW, 0, sideW, h);
+
+    const topEdge = ctx.createLinearGradient(0, 0, 0, h * 0.16);
+    topEdge.addColorStop(0, `rgba(${specialActive ? theme.accentRgb : theme.primaryRgb}, ${edgeStrength * 0.72})`);
+    topEdge.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = topEdge;
+    ctx.fillRect(0, 0, w, h * 0.16);
+
+    if (!reducedMotion && (intensity > 0.56 || specialActive)) {
+      const scanAlpha = Math.min(0.14, (intensity - 0.5) * 0.16 + (specialActive ? 0.05 : 0));
+      const scanOffset = (now * 40) % 12;
+      ctx.fillStyle = `rgba(${theme.accentRgb}, ${scanAlpha})`;
+      for (let sy = scanOffset; sy < h; sy += 12) {
+        ctx.fillRect(0, sy, 28 + intensity * 30, 1.5);
+        ctx.fillRect(w - (28 + intensity * 30), sy, 28 + intensity * 30, 1.5);
+      }
+    }
+    ctx.restore();
+  }
 }
 
 function drawFlat(w, h, time, now, beat, target, flare, pulse, reducedMotion) {
@@ -1639,7 +2677,7 @@ function shadeColor(hex, shade, alpha) {
   return `rgba(${channels.map(channel => Math.round(channel + (gray - channel) * shade)).join(",")},${alpha})`;
 }
 
-function drawHud(w, time, length, target, now, pulse, reduced) {
+function drawHud(w, time, length, target, now, pulse, reduced, breakInfo = null) {
   const { ctx } = run;
   if (root.querySelector("#hud-score")) {
     const elapsed = Math.max(0, Math.min(length, time));
@@ -1664,7 +2702,105 @@ function drawHud(w, time, length, target, now, pulse, reduced) {
     const special = root.querySelector("#hud-special-bar");
     if (special) special.style.width = `${Math.min(100, run.perfect * 100 / Math.max(1, run.notes.length))}%`;
     setText("#hud-special-state", run.training?.assists.permanentSpecial || run.streak >= 30 ? "ACTIVE" : run.perfect ? "BUILDING" : "READY");
-    if (time < 0) {
+
+    // Highlight currently active break segment on top seek-bar
+    const bIdx = breakInfo?.index ?? -1;
+    if (run.activeBreakIdx !== bIdx) {
+      run.activeBreakIdx = bIdx;
+      const markers = root.querySelectorAll("#song-break-markers .wf-scrubber-break");
+      markers.forEach((node, idx) => node.classList.toggle("is-active", idx === bIdx));
+    }
+
+    // Update break countdown banner when highway hides during long chord-free sections
+    const br = breakInfo?.item;
+    const breakEl = root.querySelector("#wf-break-overlay");
+    if (breakEl) {
+      const showStart = br ? (br.isIntro ? 0.55 : br.start + 0.35) : Infinity;
+      const showEnd = br ? (br.isOutro ? br.end : br.appearAt + 0.55) : -Infinity;
+      const showBreak = Boolean(br && time >= 0.55 && time >= showStart && time < showEnd);
+      if (!showBreak) {
+        if (run.lastBreakKey !== "hidden") {
+          run.lastBreakKey = "hidden";
+          breakEl.hidden = true;
+          breakEl.innerHTML = "";
+        }
+      } else {
+        const targetEnd = br.isOutro ? br.end : br.appearAt;
+        const remaining = Math.max(0, targetEnd - time);
+        const secs = Math.ceil(remaining);
+        const incoming = !br.isOutro && time >= br.appearAt;
+        const span = Math.max(0.5, targetEnd - showStart);
+        const brPct = Math.max(0, Math.min(100, ((time - showStart) / span) * 100));
+        const modeTag = br.isOutro ? "outro" : incoming ? "incoming" : br.isIntro ? "intro" : "break";
+        const key = `${modeTag}:${secs}`;
+        if (run.lastBreakKey !== key) {
+          run.lastBreakKey = key;
+          breakEl.hidden = false;
+          if (br.isOutro) {
+            breakEl.innerHTML = `
+              <span class="font-label text-label-sm uppercase tracking-widest text-electric-cyan">OUTRO</span>
+              <span class="font-display text-headline-sm text-dark-on-surface mt-1">Stage Clear · Enjoy the show</span>
+              <span class="font-mono text-body-sm tabular-nums text-dark-on-surface-variant mt-0.5">Ending in ${secs}s</span>
+              <div class="wf-break-progress"><div class="wf-break-progress-fill" data-break-bar style="width:${brPct.toFixed(1)}%;"></div></div>
+            `;
+          } else if (incoming) {
+            breakEl.innerHTML = `
+              <span class="font-label text-label-sm uppercase tracking-widest text-acid-lime">${br.isIntro ? "INTRO COMPLETE" : "BREAK ENDING"}</span>
+              <span class="font-display text-headline-md text-acid-lime cyber-text-glow mt-1">CHORDS INCOMING!</span>
+              <div class="wf-break-progress"><div class="wf-break-progress-fill" data-break-bar style="width:100%;"></div></div>
+            `;
+          } else {
+            const countColor = secs <= 3 ? "#B8F146" : "#FFE066";
+            breakEl.innerHTML = `
+              <span class="font-label text-label-sm uppercase tracking-widest text-electric-cyan">${br.isIntro ? "INTRO BREAK" : "INSTRUMENTAL BREAK"}</span>
+              <div class="flex items-baseline justify-center gap-3 mt-1">
+                <span class="font-body text-title-md text-dark-on-surface">Next chords appear in</span>
+                <span class="wf-break-count" style="color:${countColor}">${secs}s</span>
+              </div>
+              <div class="wf-break-progress"><div class="wf-break-progress-fill" data-break-bar style="width:${brPct.toFixed(1)}%;"></div></div>
+            `;
+          }
+        } else {
+          const bar = breakEl.querySelector("[data-break-bar]");
+          if (bar) bar.style.width = `${incoming ? 100 : brPct.toFixed(1)}%`;
+        }
+      }
+    }
+
+    const cdEl = root.querySelector("#wf-countdown-overlay");
+    if (cdEl) {
+      let nextCdKey = "hidden";
+      if (time < 0) {
+        nextCdKey = String(Math.ceil(-time));
+      } else if (time >= 0 && time < 0.55 && !run.scrubbing && (!run.offset || run.offset <= 0.55)) {
+        nextCdKey = "GO";
+      }
+      if (run.lastCountdownKey !== nextCdKey) {
+        run.lastCountdownKey = nextCdKey;
+        if (nextCdKey === "hidden") {
+          cdEl.hidden = true;
+          cdEl.innerHTML = "";
+        } else if (nextCdKey === "GO") {
+          cdEl.hidden = false;
+          cdEl.innerHTML = `
+            <div class="wf-countdown-ring" style="color:#B8F146">
+              <span class="wf-countdown-digit is-go">GO!</span>
+            </div>
+            <span class="mt-3 px-3 py-1 bg-acid-lime text-dark-background rounded-xs font-label text-label-md uppercase tracking-widest font-bold">PLAY!</span>
+          `;
+        } else {
+          const secNum = Number(nextCdKey);
+          const color = secNum >= 3 ? "#56D6E8" : secNum === 2 ? "#E8D24A" : "#E86442";
+          cdEl.hidden = false;
+          cdEl.innerHTML = `
+            <div class="wf-countdown-ring" style="color:${color}">
+              <span class="wf-countdown-digit">${escapeTitle(nextCdKey)}</span>
+            </div>
+            <span class="mt-3 px-3 py-1 bg-dark-surface-container-lowest/90 border border-border-subtle rounded-xs font-label text-label-md uppercase tracking-widest text-dark-on-surface">GET READY</span>
+          `;
+        }
+      }
+    } else if (time < 0) {
       ctx.textAlign = "center";
       ctx.strokeStyle = "#000";
       ctx.lineJoin = "round";
@@ -1737,8 +2873,26 @@ async function finish() {
   const missed = Math.max(0, result.totalNotes - result.hits);
   const denom = Math.max(1, result.totalNotes);
   const rank = result.accuracy >= 0.9 ? "S" : result.accuracy >= 0.75 ? "A" : result.accuracy >= 0.5 ? "B" : "C";
-  const hasNext = nextSongs.length > 0;
+  const roomStateAtFinish = getActiveRoomState();
+  const roomCode = run.roomCode || roomStateAtFinish.code;
+  const roundId = run.roundId || roomStateAtFinish.room?.roundId || "";
+  const inRoomRound = Boolean(roomCode && roomStateAtFinish.room);
+  const hasNext = !inRoomRound && nextSongs.length > 0;
   const autoNext = hasNext && getAutoStartQueue();
+
+  if (inRoomRound) {
+    const { user, profile } = getAccountState();
+    void updateRoomLiveStats(roomCode, user, profile, {
+      roundId,
+      instrument: finishedPart,
+      difficulty: finishedLevel,
+      score: result.score,
+      accuracy: result.accuracy,
+      streak: run.streak,
+      bestStreak: result.bestStreak,
+      finished: true,
+    });
+  }
 
   const overlay = document.createElement("div");
   overlay.className = "wf-results-overlay";
@@ -1746,7 +2900,7 @@ async function finish() {
   overlay.setAttribute("aria-modal", "true");
   overlay.setAttribute("aria-label", "Track results");
   overlay.innerHTML = `
-    <div class="wf-results-card bg-dark-surface-container-low border border-electric-cyan/40 rounded-md p-gutter-xl flex flex-col gap-gutter-xl cyber-panel">
+    <div class="wf-results-card bg-dark-surface-container-low border border-electric-cyan/40 rounded-md p-gutter-xl flex flex-col gap-gutter-lg cyber-panel">
       <div class="flex flex-col gap-gutter-xs">
         <span class="font-label text-label-sm uppercase tracking-widest text-ember-coral">${escapeTitle(finishedTitle.toUpperCase())} · ${escapeTitle(instruments[finishedPart].toUpperCase())} / ${escapeTitle(difficulties[finishedLevel].label.toUpperCase())}</span>
         <h2 class="font-display text-display-md text-dark-on-surface cyber-text-glow m-0">Track results<span class="text-acid-lime">.</span></h2>
@@ -1784,10 +2938,13 @@ async function finish() {
           <div class="h-full bg-dark-error" style="width:${(missed / denom) * 100}%"></div>
         </div>
       </div>
+      <div id="wf-results-room-box" ${inRoomRound ? "" : "hidden"} class="p-gutter-md bg-dark-surface-container-lowest border border-electric-cyan/40 rounded-sm flex flex-col gap-gutter-sm"></div>
       <p id="wf-score-save-status" role="status" class="font-body text-body-sm text-electric-cyan m-0 empty:hidden"></p>
       <div class="flex flex-wrap items-center justify-end gap-gutter-md pt-gutter-sm">
         <button type="button" data-overlay-action="home" class="px-gutter-lg py-gutter-sm bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-lg hover:border-electric-cyan">← Back to Home</button>
-        <button type="button" data-overlay-action="replay" class="px-gutter-lg py-gutter-sm bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-lg hover:border-acid-lime">Play again</button>
+        ${inRoomRound
+          ? `<button type="button" data-overlay-action="open-room" class="px-gutter-lg py-gutter-sm bg-dark-surface-container text-electric-cyan border border-electric-cyan/50 rounded-sm font-label text-label-lg hover:border-electric-cyan">Room &amp; Suggestions</button>`
+          : `<button type="button" data-overlay-action="replay" class="px-gutter-lg py-gutter-sm bg-dark-surface-container text-dark-on-surface border border-border-subtle rounded-sm font-label text-label-lg hover:border-acid-lime">Play again</button>`}
         ${hasNext ? `<button type="button" data-overlay-action="next" class="px-gutter-xl py-gutter-sm bg-acid-lime text-dark-background rounded-sm cyber-glow-lime font-label text-label-lg hover:bg-dark-primary">Next song →</button>` : ""}
       </div>
       ${autoNext ? `<p id="wf-autostart-msg" class="font-body text-body-sm text-electric-cyan text-right m-0">Starting next queued song in 3 seconds…</p>` : ""}
@@ -1795,14 +2952,121 @@ async function finish() {
   `;
 
   let autoTimer;
+  let roomOverlayTimer;
+  let unsubRoomOverlay;
   const clearOverlay = () => {
     clearTimeout(autoTimer);
+    clearInterval(roomOverlayTimer);
+    unsubRoomOverlay?.();
+    unsubRoomOverlay = undefined;
     overlay.remove();
   };
+  if (run) run.clearResultsOverlay = clearOverlay;
+
+  const roomBox = overlay.querySelector("#wf-results-room-box");
+  if (inRoomRound && roomBox) {
+    const renderRoomResultsPanel = () => {
+      if (!overlay.isConnected) return;
+      const { code, room, suggestions } = getActiveRoomState();
+      const { user, profile } = getAccountState();
+      if (!code || !room) {
+        roomBox.hidden = true;
+        return;
+      }
+      roomBox.hidden = false;
+      const members = Array.isArray(room.memberIds) ? room.memberIds : [];
+      const players = room.players || {};
+      const rows = members.map(uid => {
+        const p = players[uid] || {};
+        const matchesRound = p.scoreRoundId === roundId;
+        const isReady = isPlayerReadyForPhase(p, room);
+        return {
+          uid,
+          name: p.name || "Player",
+          avatarUrl: p.avatarUrl || "",
+          part: p.instrument || "lead",
+          diff: p.difficulty || "normal",
+          score: matchesRound ? Number(p.score || 0) : 0,
+          accuracy: matchesRound ? Math.round((Number(p.accuracy) || 0) * 100) : 100,
+          finished: Boolean(matchesRound && p.finished),
+          isReady,
+        };
+      }).sort((a, b) => b.score - a.score);
+
+      const readyCount = rows.filter(r => r.isReady).length;
+      const selfReady = rows.find(r => r.uid === user?.uid)?.isReady || false;
+      const queuedCount = (suggestions || []).filter(s => s.status === "queued").length;
+
+      let transitionHtml = "";
+      if (room.status === "countdown" && Number(room.transitionDeadline) > 0) {
+        const remMs = Math.max(0, Number(room.transitionDeadline) - getRoomServerNow());
+        const remSec = Math.ceil(remMs / 1000);
+        const pct = Math.max(0, Math.min(100, (remMs / ROOM_TRANSITION_MS) * 100));
+        transitionHtml = `
+          <div class="flex flex-col gap-1.5 pt-2 border-t border-border-subtle">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <span class="font-label text-label-sm uppercase text-acid-lime block">Up Next · ${readyCount}/${rows.length} Ready · Starting in ${remSec}s</span>
+                <span class="font-label text-title-md text-dark-on-surface truncate block">${escapeTitle(room.selectedSongTitle || "Next Song")}</span>
+              </div>
+              <button type="button" id="wf-results-ready-btn" class="px-gutter-md py-1.5 rounded-sm font-label text-label-md ${selfReady ? "bg-dark-surface-container text-acid-lime border border-acid-lime" : "bg-acid-lime text-dark-background cyber-glow-lime"}">
+                ${selfReady ? "Ready ✓ (Unready)" : "Ready for next song"}
+              </button>
+            </div>
+            <div class="w-full h-1.5 bg-dark-surface-container rounded-xs overflow-hidden">
+              <div class="h-full bg-acid-lime transition-[width] duration-300" style="width:${pct.toFixed(1)}%"></div>
+            </div>
+          </div>
+        `;
+      } else if (room.status === "playing") {
+        transitionHtml = `<p class="font-body text-body-sm text-electric-cyan m-0 pt-2 border-t border-border-subtle">Waiting for remaining players to finish…</p>`;
+      } else {
+        transitionHtml = `<p class="font-body text-body-sm text-dark-on-surface-variant m-0 pt-2 border-t border-border-subtle">${queuedCount ? `${queuedCount} queued song${queuedCount === 1 ? "" : "s"} waiting — ask host or open Room & Suggestions to start.` : "No more queued songs — suggest another song in Room & Suggestions!"}</p>`;
+      }
+
+      roomBox.innerHTML = `
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-label text-label-sm uppercase tracking-wider text-electric-cyan">Room ${escapeTitle(code)} Standings</span>
+          <span class="font-mono text-mono-sm text-dark-on-surface-variant">${rows.length}/4 players</span>
+        </div>
+        <div class="flex flex-col gap-1">
+          ${rows.map((r, i) => `
+            <div class="flex items-center justify-between gap-2 px-2 py-1 rounded-xs bg-dark-surface-container border ${r.uid === user?.uid ? "border-acid-lime/50" : "border-border-subtle"}">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="font-mono text-mono-sm text-acid-lime w-4">#${i + 1}</span>
+                ${renderAvatarHtml(r.avatarUrl, r.name, "w-6 h-6")}
+                <span class="font-label text-body-sm text-dark-on-surface truncate">${escapeTitle(r.name)}</span>
+                <span class="font-mono text-[11px] text-dark-on-surface-variant hidden sm:inline">${escapeTitle(instruments[r.part] || r.part)} · ${escapeTitle(difficulties[r.diff]?.label || r.diff)}</span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="font-mono text-body-sm tabular-nums text-dark-on-surface">${r.score.toLocaleString()}</span>
+                <span class="font-mono text-label-sm ${room.status === "countdown" ? (r.isReady ? "text-acid-lime" : "text-dark-on-surface-variant") : (r.finished ? "text-acid-lime" : "text-electric-cyan")}">${room.status === "countdown" ? (r.isReady ? "READY" : "WAIT") : (r.finished ? `${r.accuracy}%` : "PLAYING")}</span>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+        ${transitionHtml}
+      `;
+
+      roomBox.querySelector("#wf-results-ready-btn")?.addEventListener("click", async () => {
+        if (!user) return;
+        window.dispatchEvent(new Event("webfest:prepare"));
+        await setRoomReady(code, user, profile, !selfReady);
+      });
+    };
+
+    unsubRoomOverlay = subscribeActiveRoom(renderRoomResultsPanel);
+    roomOverlayTimer = setInterval(renderRoomResultsPanel, 500);
+  }
+
   overlay.addEventListener("click", async e => {
     const btn = e.target.closest("[data-overlay-action]");
     if (!btn) return;
     const act = btn.dataset.overlayAction;
+    if (act === "open-room") {
+      window.dispatchEvent(new Event("webfest:open-room"));
+      return;
+    }
     clearOverlay();
     if (act === "home") { stopRun(); openHome(null); }
     else if (act === "replay") { stopRun(); await start(); }
@@ -1984,6 +3248,106 @@ root.addEventListener("pointerdown", event => {
   hit(Number(button.dataset.lane));
 });
 root.addEventListener("lostpointercapture", event => releaseLane(Number(event.target.dataset.lane)));
+
+const roomSongCache = new Map();
+
+async function getRoomSongDoc(songId) {
+  if (!songId) return null;
+  if (roomSongCache.has(songId)) return roomSongCache.get(songId);
+  const docData = await fetchCatalogSongById(songId);
+  if (docData) roomSongCache.set(songId, docData);
+  return docData;
+}
+
+window.addEventListener("webfest:room-preload", async event => {
+  const { songId } = event.detail ?? {};
+  if (!songId) return;
+  try {
+    const songDoc = await getRoomSongDoc(songId);
+    if (!songDoc) return;
+    if (songDoc.midiUrl) void fetchMidiChart(songDoc.midiUrl).catch(() => {});
+    if (songDoc.audioUrl) void fetch(songDoc.audioUrl).catch(() => {});
+  } catch {
+    // Best-effort preload only.
+  }
+});
+
+window.addEventListener("webfest:room-start", async event => {
+  const { code, roundId, songId, songTitle, instrument: partReq, difficulty: levelReq, startAt } = event.detail ?? {};
+  if (!code || !songId) return;
+
+  // Tear down any completed results screen or previous run before launching next round.
+  if (run) stopRun();
+  if (starting) return;
+  starting = true;
+  let readyChart = null;
+  let chosenPart = partReq || "lead";
+  let chosenLevel = levelReq || "normal";
+  let songDoc = null;
+  const curtain = beginPlayTransition({
+    title: songTitle || songId,
+    instrument: chosenPart,
+    difficulty: chosenLevel,
+    status: "Loading room audio & chart…",
+  });
+
+  try {
+    await unlockAudio().catch(() => {});
+    songDoc = await getRoomSongDoc(songId);
+    if (!songDoc) throw new Error(`Could not find catalog song "${songId}".`);
+
+    const availParts = Object.keys(songDoc.parts || {}).filter(p => Object.hasOwn(instruments, p));
+    chosenPart = availParts.includes(partReq) ? partReq : (availParts[0] || "lead");
+    const availLevels = songDoc.parts?.[chosenPart] || [];
+    chosenLevel = availLevels.includes(levelReq)
+      ? levelReq
+      : (availLevels.includes("normal") ? "normal" : (availLevels[0] || "normal"));
+
+    readyChart = await loadLibraryChart({
+      docId: songDoc.docId || songDoc.id,
+      songId: songDoc.songId || songDoc.id,
+      title: songDoc.title || songTitle || songId,
+      genre: songDoc.genre || "",
+      bpm: songDoc.bpm || 120,
+      midiUrl: songDoc.midiUrl,
+      audioUrl: songDoc.audioUrl,
+      pans: songDoc.pans || [],
+      vols: songDoc.vols || [],
+      crowd: songDoc.crowd || [],
+      instrument: chosenPart,
+      difficulty: chosenLevel,
+    }, audio);
+
+    closeEditor?.();
+    closeEditor = undefined;
+    custom = {
+      ...readyChart,
+      docId: songDoc.docId || songDoc.id,
+      artist: songDoc.artist || "",
+      genre: songDoc.genre || "",
+      coverArtUrl: songDoc.coverArtUrl || "",
+    };
+    libraryRun = true;
+    nextSongs = [];
+    song = { id: custom.songId, title: custom.title, genre: songDoc.genre || "", color: "#c4f35c" };
+    instrument = chosenPart;
+    difficulty = chosenLevel;
+    scene = 2;
+    curtain.setStatus("Entering stage…");
+    await curtain.enterBlack({ minDisplayMs: 0 });
+  } catch (error) {
+    curtain.abort();
+    starting = false;
+    const message = document.createElement("p");
+    message.setAttribute("role", "status");
+    message.className = "p-gutter-md text-dark-error font-body text-body-md";
+    message.textContent = `Could not start multiplayer song: ${error?.message || error}`;
+    root.append(message);
+    return;
+  }
+  starting = false;
+  await start(startAt, { code, roundId }, curtain);
+});
 
 window.addEventListener("webfest:start", async event => {
   if (run || starting) return;

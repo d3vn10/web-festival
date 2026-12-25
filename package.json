@@ -20,6 +20,7 @@
     "@aws-sdk/client-s3": "^3.1197.0",
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "eslint": "^10.17.0",
-    "firebase": "^13.5.1"
+    "firebase": "^13.5.1",
+    "three": "0.180.0"
   }
 }

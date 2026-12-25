@@ -151,20 +151,12 @@ globalThis.tailwind.config = {
       <div class="flex items-center gap-gutter-sm">
         <div id="wf-header-volume"></div>
         <div id="wf-header-auth" class="flex items-center gap-gutter-sm"></div>
-        <div id="online-root" hidden></div>
       </div>
     </div>
   </header>
 
   <main id="game-root" class="flex-1 w-full"></main>
 
-  <script type="importmap">
-    { "imports": {
-      "three": "./vendor/build/three.module.min.js",
-      "three/addons/": "./vendor/examples/jsm/"
-    } }
-  </script>
   <script type="module" src="./src/game.js"></script>
-  <script type="module" src="./online.mjs"></script>
 </body>
 </html>

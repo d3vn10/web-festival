@@ -535,8 +535,8 @@ dd { margin: 6px 0 0; font-weight: 750; font-size: 1.5rem; }
 /* === Gameplay Playback Scrubber === */
 .wf-scrubber {
   position: relative;
-  width: 170px;
-  height: 18px;
+  width: clamp(160px, 18vw, 250px);
+  height: 20px;
   display: flex;
   align-items: center;
   cursor: pointer;
@@ -545,12 +545,37 @@ dd { margin: 6px 0 0; font-weight: 750; font-size: 1.5rem; }
 .wf-scrubber-track {
   position: relative;
   width: 100%;
-  height: 6px;
+  height: 8px;
   background: #090f13;
   border: 1px solid #2b353b;
   border-radius: 9999px;
 }
+.wf-scrubber-breaks {
+  position: absolute;
+  inset: -1px 0;
+  border-radius: 9999px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 2;
+}
+.wf-scrubber-break {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 4px;
+  background: linear-gradient(180deg, rgba(255, 224, 102, 0.92) 0%, rgba(255, 158, 44, 0.88) 100%);
+  box-shadow: 0 0 8px rgba(255, 224, 102, 0.72);
+  border-inline: 1px solid rgba(255, 255, 255, 0.55);
+  transition: filter 180ms ease, box-shadow 180ms ease;
+}
+.wf-scrubber-break.is-active {
+  background: linear-gradient(180deg, #f7ffe0 0%, #ffe066 100%);
+  box-shadow: 0 0 14px rgba(247, 255, 224, 0.95);
+  filter: brightness(1.15);
+}
 .wf-scrubber-fill {
+  position: relative;
+  z-index: 1;
   height: 100%;
   width: 0%;
   border-radius: 9999px;
@@ -559,6 +584,7 @@ dd { margin: 6px 0 0; font-weight: 750; font-size: 1.5rem; }
 }
 .wf-scrubber-thumb {
   position: absolute;
+  z-index: 3;
   top: 50%;
   left: 0%;
   width: 14px;
@@ -638,4 +664,176 @@ dd { margin: 6px 0 0; font-weight: 750; font-size: 1.5rem; }
   backdrop-filter: blur(2px);
   pointer-events: none;
 }
+
+/* === Get Ready Screen & Fade-to-Black Transition === */
+.wf-curtain {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: #000000;
+  opacity: 0;
+  transition: opacity 280ms cubic-bezier(0.2, 0, 0, 1);
+  pointer-events: auto;
+}
+.wf-curtain.is-visible {
+  opacity: 1;
+}
+.wf-curtain.is-leaving {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 380ms cubic-bezier(0.2, 0, 0, 1);
+}
+.wf-curtain-card {
+  width: 100%;
+  max-width: 560px;
+  opacity: 1;
+  transform: scale(1);
+  transition: opacity 200ms ease-out, transform 200ms ease-out;
+}
+.wf-curtain-card.is-hidden {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+/* === High-Impact Gameplay Countdown Overlay === */
+@keyframes wf-countdown-pop {
+  0% {
+    opacity: 0.2;
+    transform: scale(1.42);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes wf-countdown-ring-pulse {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.82);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.52);
+  }
+}
+.wf-countdown-wrap {
+  position: absolute;
+  left: 50%;
+  top: 42%;
+  transform: translate(-50%, -50%);
+  z-index: 15;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 28px 44px;
+  background: radial-gradient(circle, rgba(9, 15, 19, 0.88) 0%, rgba(9, 15, 19, 0.62) 55%, rgba(9, 15, 19, 0) 76%);
+}
+.wf-countdown-ring {
+  position: relative;
+  width: 156px;
+  height: 156px;
+  border-radius: 9999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 3px solid currentColor;
+  background: rgba(9, 15, 19, 0.72);
+  box-shadow: 0 0 36px currentColor, inset 0 0 24px rgba(255, 255, 255, 0.08);
+  animation: wf-countdown-pop 240ms cubic-bezier(0.18, 0.9, 0.25, 1);
+}
+.wf-countdown-ring::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+  border-radius: 9999px;
+  border: 3px solid currentColor;
+  animation: wf-countdown-ring-pulse 880ms ease-out forwards;
+}
+.wf-countdown-digit {
+  font-family: "Wix Madefor Display", sans-serif;
+  font-weight: 800;
+  font-size: 84px;
+  line-height: 1;
+  letter-spacing: -0.04em;
+  text-shadow: 0 0 28px currentColor, 0 4px 18px rgba(0, 0, 0, 0.9);
+}
+.wf-countdown-digit.is-go {
+  font-size: 56px;
+  letter-spacing: 0.04em;
+}
+@media (prefers-reduced-motion: reduce) {
+  .wf-curtain,
+  .wf-curtain.is-leaving,
+  .wf-curtain-card {
+    transition-duration: 80ms;
+  }
+  .wf-countdown-ring,
+  .wf-countdown-ring::after {
+    animation: none;
+  }
+  #keycap-grid,
+  .wf-break-wrap {
+    transition-duration: 60ms !important;
+  }
+}
+
+/* === Long Break Overlay & Keycap Fade === */
+#keycap-grid {
+  transition: opacity 280ms ease;
+}
+.play-stage.wf-break-stage #keycap-grid {
+  opacity: 0;
+  pointer-events: none;
+}
+.wf-break-wrap {
+  position: absolute;
+  left: 50%;
+  bottom: 42px;
+  transform: translateX(-50%);
+  z-index: 14;
+  pointer-events: none;
+  width: min(92vw, 420px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 16px 24px 14px;
+  background: rgba(9, 15, 19, 0.78);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 224, 102, 0.45);
+  border-radius: 8px;
+  box-shadow: 0 0 28px rgba(9, 15, 19, 0.75), 0 0 24px rgba(255, 224, 102, 0.16);
+}
+.wf-break-count {
+  font-family: "Wix Madefor Display", sans-serif;
+  font-weight: 800;
+  font-size: 46px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+  text-shadow: 0 0 22px currentColor;
+}
+.wf-break-progress {
+  width: 100%;
+  height: 4px;
+  margin-top: 10px;
+  background: rgba(221, 227, 233, 0.14);
+  border-radius: 9999px;
+  overflow: hidden;
+}
+.wf-break-progress-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, #56d6e8 0%, #ffe066 65%, #b8f146 100%);
+  transition: width 120ms linear;
+}
+
+
 

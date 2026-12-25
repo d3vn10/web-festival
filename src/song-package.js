@@ -514,6 +514,7 @@ export async function loadLibraryChart(entry, audio) {
       docId: entry.docId || "",
       songId: entry.songId || entry.docId || "",
       title: entry.title,
+      genre: entry.genre || "",
       bpm: loaded.bpm || entry.bpm || 120,
       instrument: entry.instrument,
       difficulty: entry.difficulty,
@@ -535,7 +536,7 @@ export async function loadLibraryChart(entry, audio) {
   const notes = loaded.charts[entry.instrument]?.[entry.difficulty];
   if (!notes?.length) throw new Error("This chart is unavailable. Choose another instrument or difficulty.");
   const buffer = downmix(audio, await audio.decodeAudioData(oggFromMogg(loaded.mogg)), song);
-  return { origin: "song-library", title: song.title, bpm: loaded.bpm, instrument: entry.instrument,
+  return { origin: "song-library", title: song.title, genre: song.genre || entry.genre || "", bpm: loaded.bpm, instrument: entry.instrument,
     difficulty: entry.difficulty, notes, buffer, length: Math.max(buffer.duration, loaded.length, notes.at(-1).time + 1) };
 }
 

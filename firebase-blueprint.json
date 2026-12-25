@@ -49,6 +49,10 @@
           "type": "object",
           "description": "Map of instrument name (lead, bass, drums, keys, vocals) to array of available difficulty keys."
         },
+        "difficulties": {
+          "type": "object",
+          "description": "Map of instrument name (lead, bass, drums, keys, vocals) to integer rating 1-5 or null for N/A."
+        },
         "midiUrl": {
           "type": "string",
           "description": "HTTPS or relative URL to the .mid chart file.",
@@ -361,7 +365,7 @@
     },
     "Room": {
       "title": "Room",
-      "description": "Multiplayer room lobby supporting up to 4 players.",
+      "description": "Multiplayer room lobby supporting up to 4 players, song transitions, and 30s ready checks.",
       "type": "object",
       "properties": {
         "code": {
@@ -378,7 +382,11 @@
         },
         "status": {
           "type": "string",
-          "enum": ["waiting", "playing"]
+          "enum": ["waiting", "countdown", "playing", "results"]
+        },
+        "phaseSeq": {
+          "type": "integer",
+          "description": "Monotonically increasing phase counter used to reset player ready checks across rounds."
         },
         "memberIds": {
           "type": "array",
@@ -386,7 +394,7 @@
         },
         "players": {
           "type": "object",
-          "description": "Map of UID to { name, avatarUrl, ready } (max 4 entries)."
+          "description": "Map of UID to { name, avatarUrl, ready, readySeq, instrument, difficulty, score, accuracy, streak, bestStreak, finished, scoreRoundId } (max 4 entries)."
         },
         "selectedSongId": {
           "type": "string",
@@ -396,6 +404,14 @@
           "type": "string",
           "maxLength": 240
         },
+        "selectedSongArtist": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "selectedSongCoverUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
         "selectedInstrument": {
           "type": "string",
           "enum": ["lead", "bass", "drums", "keys", "vocals"]
@@ -403,6 +419,18 @@
         "selectedDifficulty": {
           "type": "string",
           "enum": ["easy", "normal", "hard", "expert"]
+        },
+        "roundId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "roundStartAt": {
+          "type": "integer",
+          "description": "Epoch timestamp in ms when the active round audio/chart starts."
+        },
+        "transitionDeadline": {
+          "type": "integer",
+          "description": "Epoch timestamp in ms for the 30-second ready/auto-start countdown, or 0 when inactive."
         },
         "createdAt": {
           "type": "string",
@@ -417,8 +445,100 @@
         "code",
         "hostId",
         "status",
+        "phaseSeq",
         "memberIds",
         "players",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomSuggestion": {
+      "title": "RoomSuggestion",
+      "description": "A song suggested or queued by any member inside a multiplayer room.",
+      "type": "object",
+      "properties": {
+        "suggestionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "songId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "artist": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "coverArtUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "suggestedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "suggestedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "suggestedByAvatar": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "preferredInstrument": {
+          "type": "string",
+          "enum": ["lead", "bass", "drums", "keys", "vocals"]
+        },
+        "preferredDifficulty": {
+          "type": "string",
+          "enum": ["easy", "normal", "hard", "expert"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "playing", "played"]
+        },
+        "order": {
+          "type": "integer",
+          "description": "Queue ordering value (timestamp ms or promoted order)."
+        },
+        "upvoterIds": {
+          "type": "array",
+          "description": "Up to 4 UIDs of room members who upvoted this suggestion."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "suggestionId",
+        "songId",
+        "title",
+        "artist",
+        "suggestedBy",
+        "suggestedByName",
+        "suggestedByAvatar",
+        "preferredInstrument",
+        "preferredDifficulty",
+        "status",
+        "order",
+        "upvoterIds",
         "createdAt",
         "updatedAt"
       ]
@@ -447,7 +567,11 @@
     },
     "/rooms/{code}": {
       "schema": { "$ref": "#/entities/Room" },
-      "description": "Lightweight multiplayer room lobbies for signed-in users (max 4 players)."
+      "description": "Firestore multiplayer room lobbies for signed-in users (max 4 players)."
+    },
+    "/rooms/{code}/suggestions/{suggestionId}": {
+      "schema": { "$ref": "#/entities/RoomSuggestion" },
+      "description": "Member-suggested and queued songs inside a multiplayer room."
     }
   }
 }
