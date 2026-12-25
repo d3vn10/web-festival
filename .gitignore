@@ -9,3 +9,9 @@ public/shared-music/*.con
 public/shared-music/**/*.con
 !public/shared-music/catalog.json
 boards/
+QUINT/Binaries/
+QUINT/Intermediate/
+QUINT/Saved/
+QUINT/DerivedDataCache/
+QUINT/Packaged/
+QUINT/Build/Windows/FileOpenOrder/

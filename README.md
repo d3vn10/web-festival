@@ -4,6 +4,10 @@ Run `node dev-server.mjs` from the workspace and open http://127.0.0.1:4173. The
 
 Choose a track, an instrument, and a difficulty, then press or tap each lane as its notes cross the judgment line. The buttons below the highway show the active keys. Accurate hits earn more points, and consecutive hits build a multiplier. Three short synthesized tracks ship with the prototype. Audio and the note highway share the Web Audio clock.
 
+## QUINT (Unreal Engine)
+
+The native Windows version of the game is in [QUINT](QUINT/README.md).
+
 ## Multiplayer
 
 Run `node online-server.mjs` with Node.js 24 or later and open http://localhost:4174 for the combined game and invite lobby. See [ONLINE.md](ONLINE.md) for LAN play and Google sign-in setup.
